@@ -4,6 +4,7 @@ import type { Env, WhaleRow, WhaleEvent, ChildWalletCandidate } from "./types";
 import { HeliusClient } from "./helius";
 import { extractTokenAmount, parseSlicedTokenAccount } from "./spl";
 import { classifyWhaleTransaction } from "./classifier";
+import { getTokenPriceUsd } from "./price";
 import {
   formatTelegramAlert,
   sendTelegramAlert,
@@ -91,6 +92,9 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
 
   const minTokens = parseFloat(env.MIN_ALERT_TOKEN_AMOUNT || "2000") || 2000;
   const minUsd = parseFloat(env.MIN_ALERT_USD_VALUE || "50") || 50;
+
+  // Fetch token price ONCE per run (Cached, no N+1)
+  const tokenPriceUsd = await getTokenPriceUsd(mint);
 
   // 1. Load tracked whales from D1
   let whales = await loadTrackedWhales(env.DB);
@@ -195,7 +199,13 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
       const tx = parsedTxs.get(sig);
       if (!tx) continue;
 
-      const classification = classifyWhaleTransaction(tx, whale, mint, allKnownOwners);
+      const classification = classifyWhaleTransaction(
+        tx,
+        whale,
+        mint,
+        allKnownOwners,
+        tokenPriceUsd
+      );
       if (classification) {
         detectedEvents.push(classification.event);
 
@@ -206,15 +216,11 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
 
         // Filter volume to avoid spamming the channel with micro transactions
         const tokenAmount = Math.abs(classification.event.token_delta);
-        const usdMatch = classification.event.usd_or_sol_value?.match(/\$([0-9,.]+)/);
-        const parsedUsd = usdMatch ? parseFloat(usdMatch[1]!.replace(/,/g, "")) : 0;
-        const solMatch = classification.event.usd_or_sol_value?.match(/([0-9,.]+)\s*SOL/);
-        const parsedSol = solMatch ? parseFloat(solMatch[1]!.replace(/,/g, "")) : 0;
+        const estimatedUsd = tokenAmount * tokenPriceUsd;
 
         const meetsVolume =
           tokenAmount >= minTokens ||
-          parsedUsd >= minUsd ||
-          parsedSol >= 0.25 ||
+          estimatedUsd >= minUsd ||
           classification.isHighPriorityCex ||
           Boolean(classification.childCandidate);
 
@@ -300,10 +306,13 @@ export default {
         `SELECT * FROM whale_events ORDER BY block_time DESC LIMIT 10`
       ).all();
 
+      const currentPriceUsd = await getTokenPriceUsd(env.TOKEN_MINT || DEFAULT_MINT);
+
       const stats = {
         status: "online",
         tokenMint: env.TOKEN_MINT || DEFAULT_MINT,
         tokenSymbol: env.TOKEN_SYMBOL || DEFAULT_SYMBOL,
+        currentPriceUsd,
         totalTrackedWhales: whales.length,
         specialTags: {
           treasury: whales.filter((w) => w.tag === "TREASURY").length,
@@ -376,7 +385,7 @@ export default {
         tag: "TREASURY",
         event_type: "DEX_BUY",
         token_delta: 500000,
-        usd_or_sol_value: "142.5 SOL",
+        usd_or_sol_value: "$34,435.00 (~142.5 SOL)",
         counterparty: "EUDyzS75TDsPqV9uTjwSFRqzeRMCFHWbDR1eSPCtnrzv",
       };
 

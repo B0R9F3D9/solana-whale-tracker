@@ -15,6 +15,7 @@ const KNOWN_DEX_SOURCES = new Set([
 
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
 
 export interface ClassificationResult {
   event: WhaleEvent;
@@ -29,7 +30,8 @@ export function classifyWhaleTransaction(
   tx: HeliusTransaction,
   whale: WhaleRow,
   targetMint: string,
-  allKnownOwners: Set<string>
+  allKnownOwners: Set<string>,
+  tokenPriceUsd: number
 ): ClassificationResult | null {
   const isSwap =
     tx.type === "SWAP" || (tx.source && KNOWN_DEX_SOURCES.has(tx.source.toUpperCase()));
@@ -87,8 +89,10 @@ export function classifyWhaleTransaction(
     }
   }
 
+  let netWsolAmount = 0;
   let netStableAmount = 0;
   let stableSymbol = "USDC";
+
   for (const transfer of tx.tokenTransfers || []) {
     if (transfer.mint === USDC_MINT || transfer.mint === USDT_MINT) {
       stableSymbol = transfer.mint === USDT_MINT ? "USDT" : "USDC";
@@ -98,16 +102,44 @@ export function classifyWhaleTransaction(
       if (transfer.fromUserAccount === whale.owner_address) {
         netStableAmount -= transfer.tokenAmount;
       }
+    } else if (transfer.mint === WSOL_MINT) {
+      if (transfer.toUserAccount === whale.owner_address) {
+        netWsolAmount += transfer.tokenAmount;
+      }
+      if (transfer.fromUserAccount === whale.owner_address) {
+        netWsolAmount -= transfer.tokenAmount;
+      }
     }
   }
 
-  let usdOrSolValue: string | undefined;
-  if (Math.abs(netSolLamports) >= 10_000_000) {
-    // More than 0.01 SOL
-    const sol = +(Math.abs(netSolLamports) / 1e9).toFixed(3);
-    usdOrSolValue = `${sol} SOL`;
-  } else if (Math.abs(netStableAmount) >= 1) {
-    usdOrSolValue = `$${Math.abs(netStableAmount).toLocaleString()} ${stableSymbol}`;
+  // Determine quote value
+  const directSol =
+    Math.abs(netSolLamports) >= 10_000_000
+      ? +(Math.abs(netSolLamports) / 1e9).toFixed(3)
+      : Math.abs(netWsolAmount) >= 0.01
+        ? +Math.abs(netWsolAmount).toFixed(3)
+        : null;
+
+  const directStable =
+    Math.abs(netStableAmount) >= 1 ? +Math.abs(netStableAmount).toFixed(2) : null;
+
+  // Always compute USD value using real-time price
+  const estimatedUsd = +(Math.abs(netTokenDelta) * tokenPriceUsd).toFixed(2);
+  const formattedUsd = `$${estimatedUsd.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+
+  let usdOrSolValue: string;
+  if (directStable !== null) {
+    usdOrSolValue = `$${directStable.toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })} ${stableSymbol}`;
+  } else if (directSol !== null) {
+    usdOrSolValue = `${formattedUsd} (~${directSol} SOL)`;
+  } else {
+    usdOrSolValue = formattedUsd;
   }
 
   // 3. Determine Event Type
