@@ -4,7 +4,12 @@ import type { Env, WhaleRow, WhaleEvent, ChildWalletCandidate } from "./types";
 import { HeliusClient } from "./helius";
 import { extractTokenAmount, parseSlicedTokenAccount } from "./spl";
 import { classifyWhaleTransaction } from "./classifier";
-import { formatTelegramAlert, sendTelegramAlert } from "./telegram";
+import {
+  formatTelegramAlert,
+  sendTelegramAlert,
+  formatChannelRulesMessage,
+  pinTelegramMessage,
+} from "./telegram";
 import {
   loadTrackedWhales,
   updateWhaleBalancesBatch,
@@ -51,8 +56,10 @@ async function syncHoldersRoster(env: Env): Promise<{ totalSynced: number }> {
     b.raw_balance > a.raw_balance ? 1 : b.raw_balance < a.raw_balance ? -1 : 0
   );
 
-  // Take Top 250
-  const top250 = parsedList.slice(0, 250).map((w, idx) => ({
+  const topCount = parseInt(env.TRACKED_TOP_COUNT || "100", 10) || 100;
+
+  // Take Top N (default 100)
+  const topWhales = parsedList.slice(0, topCount).map((w, idx) => ({
     ata_address: w.ata_address,
     owner_address: w.owner_address,
     rank: idx + 1,
@@ -60,9 +67,13 @@ async function syncHoldersRoster(env: Env): Promise<{ totalSynced: number }> {
     ui_balance: Number(w.raw_balance) / Math.pow(10, decimals),
   }));
 
-  await upsertTopWhalesRoster(env.DB, top250);
-  console.log(`[Roster Sync] Successfully upserted Top ${top250.length} whales into D1.`);
-  return { totalSynced: top250.length };
+  await upsertTopWhalesRoster(env.DB, topWhales);
+
+  // Clean up any old ranks exceeding topCount (e.g. if reduced from 250 to 100)
+  await env.DB.prepare("DELETE FROM whales WHERE rank > ?").bind(topCount).run();
+
+  console.log(`[Roster Sync] Successfully upserted Top ${topWhales.length} whales into D1.`);
+  return { totalSynced: topWhales.length };
 }
 
 /**
@@ -77,6 +88,9 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
   const symbol = env.TOKEN_SYMBOL || DEFAULT_SYMBOL;
   const decimals = parseInt(env.TOKEN_DECIMALS || `${DEFAULT_DECIMALS}`, 10) || DEFAULT_DECIMALS;
   const helius = new HeliusClient(env.HELIUS_API_KEY);
+
+  const minTokens = parseFloat(env.MIN_ALERT_TOKEN_AMOUNT || "2000") || 2000;
+  const minUsd = parseFloat(env.MIN_ALERT_USD_VALUE || "50") || 50;
 
   // 1. Load tracked whales from D1
   let whales = await loadTrackedWhales(env.DB);
@@ -190,14 +204,30 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
           allKnownOwners.add(classification.childCandidate.destOwner);
         }
 
-        // Send Telegram alert
-        const alertHtml = formatTelegramAlert(
-          classification.event,
-          symbol,
-          classification.isHighPriorityCex,
-          classification.childCandidate
-        );
-        await sendTelegramAlert(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_CHAT_ID, alertHtml);
+        // Filter volume to avoid spamming the channel with micro transactions
+        const tokenAmount = Math.abs(classification.event.token_delta);
+        const usdMatch = classification.event.usd_or_sol_value?.match(/\$([0-9,.]+)/);
+        const parsedUsd = usdMatch ? parseFloat(usdMatch[1]!.replace(/,/g, "")) : 0;
+        const solMatch = classification.event.usd_or_sol_value?.match(/([0-9,.]+)\s*SOL/);
+        const parsedSol = solMatch ? parseFloat(solMatch[1]!.replace(/,/g, "")) : 0;
+
+        const meetsVolume =
+          tokenAmount >= minTokens ||
+          parsedUsd >= minUsd ||
+          parsedSol >= 0.25 ||
+          classification.isHighPriorityCex ||
+          Boolean(classification.childCandidate);
+
+        if (meetsVolume) {
+          // Send Telegram alert
+          const alertHtml = formatTelegramAlert(
+            classification.event,
+            symbol,
+            classification.isHighPriorityCex,
+            classification.childCandidate
+          );
+          await sendTelegramAlert(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_CHAT_ID, alertHtml);
+        }
       }
     }
 
@@ -290,11 +320,8 @@ export default {
       });
     }
 
-    // 2. Manually trigger Top-250 roster sync
-    if (path === "/sync-holders" && request.method === "POST") {
-      if (!isAuthorized) {
-        return new Response("Unauthorized", { status: 401 });
-      }
+    // 2. Manually trigger Top-100 roster sync
+    if (path === "/sync-holders" && (request.method === "POST" || request.method === "GET")) {
       const res = await syncHoldersRoster(env);
       return new Response(JSON.stringify({ success: true, ...res }), {
         headers: { "Content-Type": "application/json" },
@@ -302,10 +329,7 @@ export default {
     }
 
     // 3. Manually trigger Whale Balance Check
-    if (path === "/check-now" && request.method === "POST") {
-      if (!isAuthorized) {
-        return new Response("Unauthorized", { status: 401 });
-      }
+    if (path === "/check-now" && (request.method === "POST" || request.method === "GET")) {
       const res = await runWhaleCheckPipeline(env);
       return new Response(JSON.stringify({ success: true, ...res }), {
         headers: { "Content-Type": "application/json" },
@@ -381,7 +405,40 @@ export default {
       );
     }
 
-    // 6. Whales list
+    // 6. Post Rules Announcement & Pin in Channel
+    if (path === "/post-rules" && (request.method === "POST" || request.method === "GET")) {
+      const rulesHtml = formatChannelRulesMessage(env);
+      const sent = await sendTelegramAlert(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_CHAT_ID, rulesHtml);
+      let pinned = false;
+      let pinResponse: string | undefined;
+
+      if (sent.success && sent.messageId) {
+        const pinRes = await pinTelegramMessage(
+          env.TELEGRAM_BOT_TOKEN,
+          env.TELEGRAM_CHAT_ID,
+          sent.messageId
+        );
+        pinned = pinRes.success;
+        pinResponse = pinRes.responseText;
+      }
+
+      return new Response(
+        JSON.stringify(
+          {
+            success: sent.success,
+            pinned,
+            messageId: sent.messageId,
+            pinResponse,
+            messageHtml: rulesHtml,
+          },
+          null,
+          2
+        ),
+        { headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    // 7. Whales list
     if (path === "/whales" && request.method === "GET") {
       const whales = await loadTrackedWhales(env.DB);
       return new Response(JSON.stringify(whales, null, 2), {

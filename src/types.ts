@@ -7,6 +7,9 @@ export interface Env {
   TOKEN_DECIMALS?: string;
   TOKEN_SYMBOL?: string;
   ADMIN_SECRET?: string;
+  TRACKED_TOP_COUNT?: string;
+  MIN_ALERT_TOKEN_AMOUNT?: string;
+  MIN_ALERT_USD_VALUE?: string;
 }
 
 export interface WhaleRow {
