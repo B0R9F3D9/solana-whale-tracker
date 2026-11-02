@@ -1,0 +1,30 @@
+{
+  "name": "hold-pars",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "analyze": "bun run analyze-holders.ts",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "format": "oxfmt --write",
+    "format:check": "oxfmt --check",
+    "knip": "knip",
+    "check:all": "bun run typecheck && bun run lint && bun run knip && bun run format:check",
+    "d1:create": "wrangler d1 create whale_tracker_db",
+    "d1:init": "wrangler d1 execute whale_tracker_db --remote --file=./schema.sql",
+    "d1:init:local": "wrangler d1 execute whale_tracker_db --local --file=./schema.sql"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241106.0",
+    "@types/bun": "latest",
+    "knip": "^6.44.1",
+    "oxfmt": "^0.75.0",
+    "oxlint": "^1.90.0",
+    "typescript": "^5.6.3",
+    "wrangler": "^3.86.0"
+  }
+}

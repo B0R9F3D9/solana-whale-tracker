@@ -1,0 +1,19 @@
+name = "solana-whale-tracker"
+main = "src/index.ts"
+compatibility_date = "2024-11-01"
+
+# 1-minute Cron Trigger
+[triggers]
+crons = ["* * * * *"]
+
+# Cloudflare D1 Database Binding
+[[d1_databases]]
+binding = "DB"
+database_name = "whale_tracker_db"
+database_id = "b4c92bbd-95dd-463c-a190-dea3c011c136"
+
+# Environment Variables
+[vars]
+TOKEN_MINT = "FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win"
+TOKEN_DECIMALS = "9"
+TOKEN_SYMBOL = "1WIN"
