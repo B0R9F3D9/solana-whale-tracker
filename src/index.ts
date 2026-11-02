@@ -90,8 +90,8 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
   const decimals = parseInt(env.TOKEN_DECIMALS || `${DEFAULT_DECIMALS}`, 10) || DEFAULT_DECIMALS;
   const helius = new HeliusClient(env.HELIUS_API_KEY);
 
-  const minTokens = parseFloat(env.MIN_ALERT_TOKEN_AMOUNT || "2000") || 2000;
-  const minUsd = parseFloat(env.MIN_ALERT_USD_VALUE || "50") || 50;
+  const minUsd = parseFloat(env.MIN_ALERT_USD_VALUE || "1000") || 1000;
+  const minTokens = parseFloat(env.MIN_ALERT_TOKEN_AMOUNT || "0") || 0;
 
   // Fetch token price ONCE per run (Cached, no N+1)
   const tokenPriceUsd = await getTokenPriceUsd(mint);
@@ -219,8 +219,8 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
         const estimatedUsd = tokenAmount * tokenPriceUsd;
 
         const meetsVolume =
-          tokenAmount >= minTokens ||
           estimatedUsd >= minUsd ||
+          (minTokens > 0 && tokenAmount >= minTokens) ||
           classification.isHighPriorityCex ||
           Boolean(classification.childCandidate);
 

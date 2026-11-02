@@ -84,8 +84,7 @@ export function formatChannelRulesMessage(env: {
   const symbol = env.TOKEN_SYMBOL || "1WIN";
   const mint = env.TOKEN_MINT || "FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win";
   const topCount = env.TRACKED_TOP_COUNT || "100";
-  const minTokens = Number(env.MIN_ALERT_TOKEN_AMOUNT || "2000").toLocaleString();
-  const minUsd = env.MIN_ALERT_USD_VALUE || "50";
+  const minUsd = Number(env.MIN_ALERT_USD_VALUE || "1000").toLocaleString();
 
   return [
     `📌 <b>${symbol} WHALE TRACKER | НАСТРОЙКИ И ПРАВИЛА МОНИТОРИНГА</b>`,
@@ -97,7 +96,7 @@ export function formatChannelRulesMessage(env: {
     `• 📜 <b>Минт:</b> <code>${mint}</code>`,
     `• 🎯 <b>Выборка:</b> <b>Топ-${topCount} крупнейших холдеров</b> по балансу`,
     `• ⚡ <b>Anti-Sybil трекинг:</b> Автоматический захват и отслеживание дочерних кошельков при сплитах (переводах на новые адреса)`,
-    `• 🔍 <b>Порог фильтрации объема:</b> от <b>${minTokens} ${symbol}</b> (или от <b>$${minUsd}</b> эквивалента)`,
+    `• 🔍 <b>Порог фильтрации объема:</b> от <b>$${minUsd}</b> эквивалента сделки`,
     `• ⏱ <b>Частота сканирования:</b> Каждую <b>1 минуту</b> (Cloudflare Workers + Helius)`,
     "",
     `🔔 <b>Отслеживаемые типы транзакций:</b>`,
@@ -107,7 +106,7 @@ export function formatChannelRulesMessage(env: {
     `🚨 <b>CEX / TREASURY</b> — Движения казначейства и биржевых маркет-мейкеров`,
     "",
     `🔇 <b>Фильтрация шума:</b>`,
-    `Мелкие розничные свопы и пылевые переводы автоматически отсекаются. Баланс пула ликвидности актуализируется в тихом режиме без спама в канал.`,
+    `Все розничные свопы и мелкие переводы меньше $${minUsd} автоматически отсекаются. Баланс пула ликвидности актуализируется в тихом режиме без спама в канал.`,
     "",
     `🔗 <i>В каждом уведомлении прикреплены прямые ссылки на транзакцию и кошелек в Solscan.</i>`,
   ].join("\n");
