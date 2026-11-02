@@ -31,7 +31,8 @@ export function classifyWhaleTransaction(
   whale: WhaleRow,
   targetMint: string,
   allKnownOwners: Set<string>,
-  tokenPriceUsd: number
+  tokenPriceUsd: number,
+  decimals = 9
 ): ClassificationResult | null {
   const isSwap =
     tx.type === "SWAP" || (tx.source && KNOWN_DEX_SOURCES.has(tx.source.toUpperCase()));
@@ -163,11 +164,17 @@ export function classifyWhaleTransaction(
         whale.rank !== null
       ) {
         eventType = "WHALE_SPLIT";
+        const initialUiBalance = Math.abs(netTokenDelta);
+        const initialRawBalance = BigInt(
+          Math.round(initialUiBalance * Math.pow(10, decimals))
+        ).toString();
+
         childCandidate = {
           destAta: candidateDestAta,
           destOwner: candidateDestOwner,
           tag: `CHILD_OF_RANK_${whale.rank}`,
-          initialBalance: BigInt(Math.floor(Math.abs(netTokenDelta))),
+          initialRawBalance,
+          initialUiBalance,
           lastSignature: tx.signature,
         };
       }

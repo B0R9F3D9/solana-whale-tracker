@@ -40,7 +40,8 @@ export interface ChildWalletCandidate {
   destAta: string;
   destOwner: string;
   tag: string;
-  initialBalance: bigint;
+  initialRawBalance: string;
+  initialUiBalance: number;
   lastSignature: string;
 }
 

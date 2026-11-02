@@ -1,4 +1,4 @@
-// Helius RPC & Enhanced API Client
+// Helius RPC & Enhanced API Client (Optimized JSON-RPC Batching)
 
 import type { HeliusTransaction } from "./types";
 
@@ -58,27 +58,58 @@ export class HeliusClient {
   }
 
   /**
-   * Phase B: Fetch recent transaction signatures for a specific ATA.
-   * If `untilSignature` is provided, fetches only new signatures since that tx.
+   * Phase B: JSON-RPC Batching for getSignaturesForAddress.
+   * Sends multiple JSON-RPC calls in a SINGLE HTTP POST request.
+   * Eliminates N+1 subrequests in Cloudflare Workers!
    */
-  async getSignaturesForAddress(
-    ataAddress: string,
-    untilSignature: string | null,
-    limit = 15
-  ): Promise<Array<{ signature: string; blockTime: number | null; err: any }>> {
-    const config: Record<string, any> = { limit };
-    if (untilSignature) {
-      config.until = untilSignature;
+  async getSignaturesForAddressesBatch(
+    requests: Array<{ ataAddress: string; untilSignature: string | null }>
+  ): Promise<Map<string, string[]>> {
+    const result = new Map<string, string[]>();
+    if (requests.length === 0) return result;
+
+    const chunkSize = 25; // Safe JSON-RPC batch size
+    for (let i = 0; i < requests.length; i += chunkSize) {
+      const chunk = requests.slice(i, i + chunkSize);
+      const payload = chunk.map((req, idx) => ({
+        jsonrpc: "2.0",
+        id: idx,
+        method: "getSignaturesForAddress",
+        params: [
+          req.ataAddress,
+          // CRITICAL FIX: If untilSignature is null, limit = 1 to prevent pulling ancient history!
+          req.untilSignature ? { limit: 15, until: req.untilSignature } : { limit: 1 },
+        ],
+      }));
+
+      try {
+        const res = await fetch(this.rpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+
+        if (!res.ok) {
+          console.warn(`[Helius Batch] HTTP ${res.status}: ${await res.text()}`);
+          continue;
+        }
+
+        const batchData = await res.json();
+        if (Array.isArray(batchData)) {
+          for (const item of batchData) {
+            const req = chunk[item.id];
+            if (req && Array.isArray(item.result)) {
+              const validSigs = item.result.filter((s: any) => !s.err).map((s: any) => s.signature);
+              result.set(req.ataAddress, validSigs);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn("[Helius Batch] Failed to execute JSON-RPC batch:", err);
+      }
     }
 
-    const res = await this.rpcCall<
-      Array<{ signature: string; blockTime: number | null; err: any }>
-    >("getSignaturesForAddress", [ataAddress, config]).catch((err) => {
-      console.warn(`[Helius] getSignaturesForAddress failed for ${ataAddress}:`, err);
-      return [];
-    });
-
-    return (res || []).filter((s) => !s.err);
+    return result;
   }
 
   /**
@@ -122,7 +153,7 @@ export class HeliusClient {
   }
 
   /**
-   * Phase C: Fast Top-250 Roster Sync via getProgramAccounts with dataSlice.
+   * Phase C: Fast Top Roster Sync via getProgramAccounts with dataSlice.
    * Fetches only:
    * - owner pubkey (32 bytes at offset 32)
    * - amount u64 (8 bytes at offset 64) -> total 40 bytes slice!

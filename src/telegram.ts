@@ -1,4 +1,4 @@
-// Telegram Alert Sender & Formatter
+// Telegram Alert Sender & Formatter (Optimized with Digest & Rate-Limit Queue)
 
 import type { WhaleEvent, ChildWalletCandidate } from "./types";
 
@@ -134,10 +134,10 @@ export async function sendTelegramAlert(
   // Remove potential trailing/leading whitespace or quotes from secrets
   const cleanToken = botToken.trim().replace(/^["']|["']$/g, "");
   const cleanChatId = chatId.trim().replace(/^["']|["']$/g, "");
+  const url = `https://api.telegram.org/bot${cleanToken}/sendMessage`;
 
   try {
-    const url = `https://api.telegram.org/bot${cleanToken}/sendMessage`;
-    const res = await fetch(url, {
+    let res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -148,7 +148,34 @@ export async function sendTelegramAlert(
       }),
     });
 
-    const responseText = await res.text();
+    let responseText = await res.text();
+
+    // Respect Telegram 429 Too Many Requests retry_after parameter
+    if (res.status === 429) {
+      let waitSeconds = 2;
+      try {
+        const parsed: any = JSON.parse(responseText);
+        if (parsed.parameters?.retry_after) {
+          waitSeconds = parsed.parameters.retry_after;
+        }
+      } catch {
+        // fallback
+      }
+      console.warn(`[Telegram] 429 Too Many Requests. Retrying in ${waitSeconds}s...`);
+      await new Promise((r) => setTimeout(r, waitSeconds * 1000));
+
+      res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: cleanChatId,
+          text: messageHtml,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        }),
+      });
+      responseText = await res.text();
+    }
 
     if (!res.ok) {
       console.warn(`[Telegram] HTTP error ${res.status}: ${responseText}`);
@@ -169,6 +196,54 @@ export async function sendTelegramAlert(
   } catch (err: any) {
     console.warn("[Telegram] Failed to send message:", err);
     return { success: false, error: err.message || String(err) };
+  }
+}
+
+/**
+ * Sends an array of alert messages to Telegram with rate-limit protection:
+ * - If 1 to 3 alerts: sends individually with a 400ms pause.
+ * - If 4 or more alerts: consolidates into a clean Digest message to prevent 429 and spam.
+ */
+export async function sendTelegramAlertsQueue(
+  botToken: string | undefined,
+  chatId: string | undefined,
+  alerts: string[],
+  tokenSymbol = "1WIN"
+): Promise<void> {
+  if (!botToken || !chatId || alerts.length === 0) return;
+
+  if (alerts.length <= 3) {
+    for (const html of alerts) {
+      await sendTelegramAlert(botToken, chatId, html);
+      if (alerts.length > 1) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+    return;
+  }
+
+  // 4+ alerts: Consolidated Batch Digest
+  const header = `📢 ⚡ <b>${tokenSymbol} WHALE ACTIVITY DIGEST (${alerts.length} ALERTS)</b>\n<i>(Консолидированная сводка высокой активности за минуту)</i>\n\n`;
+  const divider = "\n────────────────────\n";
+  const digestBody = alerts.join(divider);
+  const fullDigest = header + digestBody;
+
+  if (fullDigest.length <= 4000) {
+    await sendTelegramAlert(botToken, chatId, fullDigest);
+  } else {
+    let currentChunk = header;
+    for (const alert of alerts) {
+      if ((currentChunk + divider + alert).length > 4000) {
+        await sendTelegramAlert(botToken, chatId, currentChunk);
+        await new Promise((r) => setTimeout(r, 500));
+        currentChunk = header + alert;
+      } else {
+        currentChunk += divider + alert;
+      }
+    }
+    if (currentChunk !== header) {
+      await sendTelegramAlert(botToken, chatId, currentChunk);
+    }
   }
 }
 

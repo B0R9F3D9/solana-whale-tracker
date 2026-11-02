@@ -98,8 +98,7 @@ export async function recordWhaleEventsBatch(db: D1Database, events: WhaleEvent[
  */
 export async function registerChildWalletsBatch(
   db: D1Database,
-  children: ChildWalletCandidate[],
-  decimals: number
+  children: ChildWalletCandidate[]
 ): Promise<void> {
   if (children.length === 0) return;
 
@@ -107,7 +106,6 @@ export async function registerChildWalletsBatch(
   const statements: D1PreparedStatement[] = [];
 
   for (const c of children) {
-    const uiBalance = Number(c.initialBalance) / Math.pow(10, decimals);
     statements.push(
       db
         .prepare(
@@ -124,8 +122,8 @@ export async function registerChildWalletsBatch(
           c.destAta,
           c.destOwner,
           c.tag,
-          c.initialBalance.toString(),
-          uiBalance,
+          c.initialRawBalance,
+          c.initialUiBalance,
           c.lastSignature,
           now
         )
@@ -136,7 +134,10 @@ export async function registerChildWalletsBatch(
 }
 
 /**
- * Upserts Top-250 roster from on-chain sync, preserving manual tags
+ * Upserts Top roster from on-chain sync:
+ * 1. Resets old ranks (prevents duplicate ranks and ghost rank retention).
+ * 2. Upserts new top roster.
+ * 3. Removes demoted regular whales (preserving custom tagged wallets: TREASURY, CEX_MM, LP_POOL, CHILD_OF_*).
  */
 export async function upsertTopWhalesRoster(
   db: D1Database,
@@ -149,7 +150,10 @@ export async function upsertTopWhalesRoster(
   }>
 ): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
-  const statements: D1PreparedStatement[] = [];
+  const statements: D1PreparedStatement[] = [
+    // 1. Reset all old ranks before updating
+    db.prepare(`UPDATE whales SET rank = NULL WHERE rank IS NOT NULL`),
+  ];
 
   for (const w of roster) {
     statements.push(
@@ -167,6 +171,9 @@ export async function upsertTopWhalesRoster(
         .bind(w.ata_address, w.owner_address, w.rank, w.raw_balance, w.ui_balance, now)
     );
   }
+
+  // 2. Remove demoted regular whales outside the top list (preserving tagged addresses)
+  statements.push(db.prepare(`DELETE FROM whales WHERE rank IS NULL AND tag = 'WHALE'`));
 
   await executeBatchChunked(db, statements);
 }
