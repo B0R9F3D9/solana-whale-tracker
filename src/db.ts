@@ -2,6 +2,15 @@
 
 import type { WhaleRow, WhaleEvent, ChildWalletCandidate } from "./types";
 
+export interface RosterItem {
+  ata_address: string;
+  owner_address: string;
+  rank: number | null;
+  tag: string;
+  raw_balance: string; // BigInt as string
+  ui_balance: number;
+}
+
 /**
  * Loads all tracked whales from D1
  */
@@ -112,7 +121,10 @@ export async function registerChildWalletsBatch(
           `INSERT INTO whales (ata_address, owner_address, rank, tag, raw_balance, ui_balance, last_signature, updated_at)
          VALUES (?, ?, NULL, ?, ?, ?, ?, ?)
          ON CONFLICT(ata_address) DO UPDATE SET
-           tag = excluded.tag,
+           tag = CASE
+             WHEN whales.tag = 'LP_POOL' THEN 'LP_POOL'
+             ELSE excluded.tag
+           END,
            raw_balance = excluded.raw_balance,
            ui_balance = excluded.ui_balance,
            last_signature = COALESCE(excluded.last_signature, whales.last_signature),
@@ -136,19 +148,11 @@ export async function registerChildWalletsBatch(
 /**
  * Upserts Top roster from on-chain sync:
  * 1. Resets old ranks (prevents duplicate ranks and ghost rank retention).
- * 2. Upserts new top roster.
+ * 2. Upserts new top roster (whales with ranks 1..N and LP pools with rank = NULL and tag = 'LP_POOL').
  * 3. Removes demoted regular whales (preserving custom tagged wallets: TREASURY, CEX_MM, LP_POOL, CHILD_OF_*).
+ * 4. Cleans up rogue child wallets created by pool ranks.
  */
-export async function upsertTopWhalesRoster(
-  db: D1Database,
-  roster: Array<{
-    ata_address: string;
-    owner_address: string;
-    rank: number;
-    raw_balance: string; // BigInt as string
-    ui_balance: number;
-  }>
-): Promise<void> {
+export async function upsertTopWhalesRoster(db: D1Database, roster: RosterItem[]): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
   const statements: D1PreparedStatement[] = [
     // 1. Reset all old ranks before updating
@@ -160,20 +164,42 @@ export async function upsertTopWhalesRoster(
       db
         .prepare(
           `INSERT INTO whales (ata_address, owner_address, rank, tag, raw_balance, ui_balance, last_signature, updated_at)
-         VALUES (?, ?, ?, 'WHALE', ?, ?, NULL, ?)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
          ON CONFLICT(ata_address) DO UPDATE SET
            owner_address = excluded.owner_address,
            rank = excluded.rank,
+           tag = CASE
+             WHEN excluded.tag = 'LP_POOL' THEN 'LP_POOL'
+             WHEN whales.tag IN ('LP_POOL', 'TREASURY', 'CEX_MM', 'BINANCE_CLUSTER') THEN whales.tag
+             ELSE excluded.tag
+           END,
            raw_balance = excluded.raw_balance,
            ui_balance = excluded.ui_balance,
            updated_at = excluded.updated_at`
         )
-        .bind(w.ata_address, w.owner_address, w.rank, w.raw_balance, w.ui_balance, now)
+        .bind(w.ata_address, w.owner_address, w.rank, w.tag, w.raw_balance, w.ui_balance, now)
     );
   }
 
   // 2. Remove demoted regular whales outside the top list (preserving tagged addresses)
   statements.push(db.prepare(`DELETE FROM whales WHERE rank IS NULL AND tag = 'WHALE'`));
+
+  // 3. Purge rogue child wallets created when pools were previously misidentified with ranks
+  statements.push(
+    db.prepare(`
+      DELETE FROM whales 
+      WHERE tag LIKE 'CHILD_OF_RANK_%' 
+        AND (
+          owner_address IN (SELECT owner_address FROM whales WHERE tag = 'LP_POOL')
+          OR tag IN (SELECT 'CHILD_OF_RANK_' || rank FROM whales WHERE tag = 'LP_POOL' AND rank IS NOT NULL)
+        )
+    `)
+  );
+
+  // 4. Ensure any pool has rank = NULL so it is never displayed as a ranked whale
+  statements.push(
+    db.prepare(`UPDATE whales SET rank = NULL WHERE tag = 'LP_POOL' AND rank IS NOT NULL`)
+  );
 
   await executeBatchChunked(db, statements);
 }
@@ -204,4 +230,37 @@ export async function setWalletTag(
 
   const res = await db.prepare(query).bind(tag, param).run();
   return res.meta.changes || 0;
+}
+
+/**
+ * One-off or on-demand cleanup of known pool addresses and rogue child wallets
+ */
+export async function cleanupPoolArtifacts(
+  db: D1Database,
+  poolAddresses: string[]
+): Promise<number> {
+  if (poolAddresses.length === 0) return 0;
+
+  const statements: D1PreparedStatement[] = [];
+  for (const pool of poolAddresses) {
+    statements.push(
+      db
+        .prepare(
+          `UPDATE whales SET tag = 'LP_POOL', rank = NULL WHERE owner_address = ? OR ata_address = ?`
+        )
+        .bind(pool, pool)
+    );
+  }
+
+  // Delete child wallets created for pools or whose owner is a pool
+  statements.push(
+    db.prepare(`
+      DELETE FROM whales 
+      WHERE tag LIKE 'CHILD_OF_RANK_%'
+        AND owner_address IN (SELECT owner_address FROM whales WHERE tag = 'LP_POOL')
+    `)
+  );
+
+  await executeBatchChunked(db, statements);
+  return statements.length;
 }

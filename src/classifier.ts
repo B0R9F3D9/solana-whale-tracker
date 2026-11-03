@@ -13,6 +13,32 @@ const KNOWN_DEX_SOURCES = new Set([
   "OPENBOOK",
 ]);
 
+const KNOWN_DEX_PROGRAM_IDS = new Set([
+  // Meteora
+  "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo", // Meteora DLMM
+  "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB", // Meteora Dynamic AMM
+  "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG", // Meteora DAMM v2
+  "24Uqj9JCLxUeoC3hGfh5W3s9FM9uCHDS2SG3LYwBpyTi", // Meteora Vault
+  // Raydium
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8", // Raydium AMM V4
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaWDAerKGRQK3", // Raydium CLMM
+  "CPMMoo8Lqvt82RcqRdBxwsvxmBN9TNXbiNuP3L89N88P", // Raydium CPMM
+  "routeUGWgMr8bvFaJudtiKiRieTXQ5AKDYmmwgURjM7", // Raydium Router
+  "5quBtoiQq8rwRtTbmStgnvi9iqydqBa9Gy8qtHyNDuKZ", // Raydium Authority V4
+  // Orca
+  "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc", // Orca Whirlpool
+  "9W959DqEETiGZocYWCQPaJ6sBmUzgfxXfqGeTEdp3aQP", // Orca Legacy
+  // OpenBook & Phoenix
+  "srmqPvymJeFKQ4zGQed1GFppgkRHL9kaELCbyksJtPX", // OpenBook V1
+  "opnb2axmLSspHG2guagZHeGmzsYgBkQW9DYTjDgpmn", // OpenBook V2
+  "PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY", // Phoenix
+  // Pump.fun & Moonshot & Lifinity
+  "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", // Pump.fun
+  "MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG", // Moonshot
+  "EewxydAPCCVuNEyrVN68PuSYdQ7wKn27V9Gjeoi8dy3S", // Lifinity V1
+  "2wT8Yq49kHgDzXuPxZSaeLaH1qbmGXtEyPy64bL7aD3c", // Lifinity V2
+]);
+
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
@@ -21,6 +47,17 @@ export interface ClassificationResult {
   event: WhaleEvent;
   childCandidate: ChildWalletCandidate | null;
   isHighPriorityCex: boolean;
+  actualUsdValue: number;
+}
+
+/**
+ * Checks if an address is a known DEX contract, pool, or program account
+ */
+export function isKnownDexOrPool(address: string | undefined, knownPools?: Set<string>): boolean {
+  if (!address) return false;
+  if (KNOWN_DEX_PROGRAM_IDS.has(address)) return true;
+  if (knownPools && knownPools.has(address)) return true;
+  return false;
 }
 
 /**
@@ -32,10 +69,16 @@ export function classifyWhaleTransaction(
   targetMint: string,
   allKnownOwners: Set<string>,
   tokenPriceUsd: number,
-  decimals = 9
+  decimals = 9,
+  solPriceUsd = 0,
+  knownPoolAddresses?: Set<string>,
+  minAlertUsd = 1000,
+  minAlertTokens = 0
 ): ClassificationResult | null {
-  const isSwap =
-    tx.type === "SWAP" || (tx.source && KNOWN_DEX_SOURCES.has(tx.source.toUpperCase()));
+  // Pools are not whales: never generate whale alerts for LP_POOL
+  if (whale.tag === "LP_POOL") {
+    return null;
+  }
 
   // 1. Calculate net token movement for this whale
   let tokenIn = 0;
@@ -124,12 +167,29 @@ export function classifyWhaleTransaction(
   const directStable =
     Math.abs(netStableAmount) >= 1 ? +Math.abs(netStableAmount).toFixed(2) : null;
 
-  // Always compute USD value using real-time price
-  const estimatedUsd = +(Math.abs(netTokenDelta) * tokenPriceUsd).toFixed(2);
-  const formattedUsd = `$${estimatedUsd.toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
+  // Determine whether this transaction is an exchange of tokens for quote currency (Swap)
+  const hasQuoteExchange =
+    (directStable !== null && directStable > 0) || (directSol !== null && directSol > 0);
+
+  const isSwap =
+    tx.type === "SWAP" ||
+    (tx.source && KNOWN_DEX_SOURCES.has(tx.source.toUpperCase())) ||
+    hasQuoteExchange;
+
+  // 3. Compute accurate USD value
+  // If direct stablecoin was used, use the exact stable amount!
+  // If SOL was used and SOL price is known, use directSol * solPrice.
+  // Otherwise estimate with token price.
+  const estimatedTokenUsd = +(Math.abs(netTokenDelta) * tokenPriceUsd).toFixed(2);
+
+  let actualUsdValue: number;
+  if (directStable !== null) {
+    actualUsdValue = directStable;
+  } else if (directSol !== null && solPriceUsd > 0) {
+    actualUsdValue = +(directSol * solPriceUsd).toFixed(2);
+  } else {
+    actualUsdValue = estimatedTokenUsd;
+  }
 
   let usdOrSolValue: string;
   if (directStable !== null) {
@@ -138,12 +198,19 @@ export function classifyWhaleTransaction(
       maximumFractionDigits: 2,
     })} ${stableSymbol}`;
   } else if (directSol !== null) {
-    usdOrSolValue = `${formattedUsd} (~${directSol} SOL)`;
+    const formattedSolUsd = `$${actualUsdValue.toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+    usdOrSolValue = `${formattedSolUsd} (~${directSol} SOL)`;
   } else {
-    usdOrSolValue = formattedUsd;
+    usdOrSolValue = `$${actualUsdValue.toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
   }
 
-  // 3. Determine Event Type
+  // 4. Determine Event Type & Anti-Sybil Child Candidate
   let eventType: WhaleEvent["event_type"] = "TRANSFER_OUT";
   let childCandidate: ChildWalletCandidate | null = null;
 
@@ -153,15 +220,26 @@ export function classifyWhaleTransaction(
     if (netTokenDelta > 0) {
       eventType = "TRANSFER_IN";
     } else {
-      // Outgoing transfer
       eventType = "TRANSFER_OUT";
 
       // Anti-Sybil / Whale Split: If whale transfers tokens to an address not already in tracked whales
+      const isDestPoolOrProgram =
+        isKnownDexOrPool(candidateDestOwner, knownPoolAddresses) ||
+        isKnownDexOrPool(candidateDestAta, knownPoolAddresses);
+
+      // Only qualify as WHALE_SPLIT if the volume meets the minimum threshold
+      const meetsVolumeThreshold =
+        actualUsdValue >= minAlertUsd ||
+        (minAlertTokens > 0 && Math.abs(netTokenDelta) >= minAlertTokens);
+
       if (
         candidateDestOwner &&
         candidateDestAta &&
+        !isDestPoolOrProgram &&
         !allKnownOwners.has(candidateDestOwner) &&
-        whale.rank !== null
+        whale.rank !== null &&
+        whale.tag !== "LP_POOL" &&
+        meetsVolumeThreshold
       ) {
         eventType = "WHALE_SPLIT";
         const initialUiBalance = Math.abs(netTokenDelta);
@@ -181,7 +259,7 @@ export function classifyWhaleTransaction(
     }
   }
 
-  // 4. Check for high priority alerts (CEX MM, Binance cluster, Treasury)
+  // 5. Check for high priority alerts (CEX MM, Binance cluster, Treasury)
   const isHighPriorityCex =
     whale.tag === "CEX_MM" || whale.tag === "BINANCE_CLUSTER" || whale.tag === "TREASURY";
 
@@ -201,5 +279,6 @@ export function classifyWhaleTransaction(
     event,
     childCandidate,
     isHighPriorityCex,
+    actualUsdValue,
   };
 }

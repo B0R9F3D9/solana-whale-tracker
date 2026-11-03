@@ -90,12 +90,20 @@ bun run deploy
 
 ## 🏷 Разметка ключевых кошельков (CEX, LP, Treasury)
 
-После первого запуска и авто-синка топа холдеров выполните SQL-запрос для разметки известных адресов:
+> **Автоматическое определение пулов ликвидности (DEX Pools / AMM):**  
+> Пул-адреса (Meteora DLMM, Meteora DAMM, Raydium, Orca и др., включая `E8eQ...`) определяются **автоматически** через DexScreener API и проверку ончейн-программ владельцев. Они помечаются тегом `LP_POOL`, их `rank` сбрасывается в `NULL` (чтобы не занимать места реальных китов), а их сигнатуры не спамят канал и не плодят ложных дочерних кошельков.
+
+Для ручной очистки старых записей пулов и ресинка топа можно вызвать эндпоинт:
+
+```bash
+curl -X POST "https://<your-worker>.workers.dev/cleanup-pools" -H "Authorization: Bearer <ADMIN_SECRET>"
+```
+
+После первого запуска и авто-синка топа холдеров вы можете дополнительно разметить известные адреса (Treasury, CEX):
 
 ```bash
 npx wrangler d1 execute whale_tracker_db --remote --command="
 UPDATE whales SET tag = 'TREASURY' WHERE owner_address LIKE '3rcvM%';
-UPDATE whales SET tag = 'LP_POOL' WHERE owner_address LIKE 'EUDyz%' OR ata_address LIKE 'EUDyz%';
 UPDATE whales SET tag = 'CEX_MM' WHERE owner_address LIKE 'HXvnM%';
 UPDATE whales SET tag = 'BINANCE_CLUSTER' WHERE rank BETWEEN 9 AND 16;
 "

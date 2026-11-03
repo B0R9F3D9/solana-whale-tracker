@@ -4,8 +4,8 @@
 import type { Env, WhaleRow, WhaleEvent, ChildWalletCandidate } from "./types";
 import { HeliusClient } from "./helius";
 import { extractTokenAmount, extractSlicedAmount, decodeOwnerFromSlice } from "./spl";
-import { classifyWhaleTransaction } from "./classifier";
-import { getTokenPriceUsd } from "./price";
+import { classifyWhaleTransaction, isKnownDexOrPool } from "./classifier";
+import { getTokenPriceUsd, getSolPriceUsd, getKnownPoolAddresses } from "./price";
 import {
   formatTelegramAlert,
   sendTelegramAlert,
@@ -20,6 +20,8 @@ import {
   registerChildWalletsBatch,
   upsertTopWhalesRoster,
   setWalletTag,
+  cleanupPoolArtifacts,
+  type RosterItem,
 } from "./db";
 
 const DEFAULT_MINT = "FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win";
@@ -28,9 +30,12 @@ const DEFAULT_DECIMALS = 9;
 
 /**
  * Phase C: Ultra-fast Top Roster Sync using getProgramAccounts (dataSlice: 40 bytes)
- * Optimized: Sorts raw bigints first and decodes Base58 ONLY for the final top 100 (saving 99% CPU time).
+ * Optimized: Automatically identifies and filters Liquidity Pools (DEX AMMs, Raydium, Meteora, Orca).
+ * Assigns ranks 1..N ONLY to real whale holders. Pools receive tag 'LP_POOL' and rank = NULL.
  */
-async function syncHoldersRoster(env: Env): Promise<{ totalSynced: number }> {
+async function syncHoldersRoster(
+  env: Env
+): Promise<{ totalSynced: number; poolsDetected: number }> {
   const mint = env.TOKEN_MINT || DEFAULT_MINT;
   const decimals = parseInt(env.TOKEN_DECIMALS || `${DEFAULT_DECIMALS}`, 10) || DEFAULT_DECIMALS;
   const helius = new HeliusClient(env.HELIUS_API_KEY);
@@ -58,20 +63,75 @@ async function syncHoldersRoster(env: Env): Promise<{ totalSynced: number }> {
 
   const topCount = parseInt(env.TRACKED_TOP_COUNT || "100", 10) || 100;
 
-  // Decode Base58 ONLY for the top N accounts (bypassing 50,000 quadratic Base58 decodes!)
-  const topWhales = rawList.slice(0, topCount).map((w, idx) => ({
+  // Take candidate accounts (up to 2x topCount to ensure we fill topCount real whales after filtering pools)
+  const candidateAccounts = rawList.slice(0, Math.min(rawList.length, topCount * 2));
+
+  // Decode Base58 for candidates
+  const decodedCandidates = candidateAccounts.map((w) => ({
     ata_address: w.pubkey,
     owner_address: decodeOwnerFromSlice(w.bytes),
-    rank: idx + 1,
     raw_balance: w.raw_balance.toString(),
     ui_balance: Number(w.raw_balance) / Math.pow(10, decimals),
   }));
 
-  // Upsert roster into D1 (handles resetting ranks and purging demoted regular whales)
-  await upsertTopWhalesRoster(env.DB, topWhales);
+  // Fetch known DEX pool addresses from DexScreener
+  const dexPoolAddresses = await getKnownPoolAddresses(mint);
 
-  console.log(`[Roster Sync] Successfully upserted Top ${topWhales.length} whales into D1.`);
-  return { totalSynced: topWhales.length };
+  // Check on-chain program owners via getMultipleAccounts in chunks of 100
+  const uniqueOwners = Array.from(new Set(decodedCandidates.map((c) => c.owner_address)));
+  const ownerProgramMap = new Map<string, string>();
+
+  for (let i = 0; i < uniqueOwners.length; i += 100) {
+    const chunk = uniqueOwners.slice(i, i + 100);
+    const accs = await helius.getMultipleAccounts(chunk);
+    chunk.forEach((owner, idx) => {
+      const acc = accs[idx];
+      if (acc?.owner) {
+        ownerProgramMap.set(owner, acc.owner);
+      }
+    });
+  }
+
+  const rosterItems: RosterItem[] = [];
+  let currentRank = 1;
+  let poolsDetected = 0;
+
+  for (const item of decodedCandidates) {
+    const programOwner = ownerProgramMap.get(item.owner_address);
+    const isPool =
+      isKnownDexOrPool(item.owner_address, dexPoolAddresses) ||
+      isKnownDexOrPool(item.ata_address, dexPoolAddresses) ||
+      (programOwner && isKnownDexOrPool(programOwner)) ||
+      (programOwner &&
+        programOwner !== "11111111111111111111111111111111" &&
+        programOwner.startsWith("Tokenkeg"));
+
+    if (isPool) {
+      poolsDetected++;
+      rosterItems.push({
+        ...item,
+        rank: null,
+        tag: "LP_POOL",
+      });
+    } else if (currentRank <= topCount) {
+      rosterItems.push({
+        ...item,
+        rank: currentRank++,
+        tag: "WHALE",
+      });
+    }
+  }
+
+  // Upsert roster into D1 (handles resetting ranks and purging demoted regular whales)
+  await upsertTopWhalesRoster(env.DB, rosterItems);
+
+  // Clean up any rogue pool records and child wallets
+  await cleanupPoolArtifacts(env.DB, Array.from(dexPoolAddresses));
+
+  console.log(
+    `[Roster Sync] Successfully upserted Top ${rosterItems.length} accounts (${currentRank - 1} whales, ${poolsDetected} LP pools) into D1.`
+  );
+  return { totalSynced: rosterItems.length, poolsDetected };
 }
 
 /**
@@ -91,8 +151,10 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
   const minUsd = parseFloat(env.MIN_ALERT_USD_VALUE || "1000") || 1000;
   const minTokens = parseFloat(env.MIN_ALERT_TOKEN_AMOUNT || "0") || 0;
 
-  // 1. Fetch token price ONCE per run (Cached in-memory, NO N+1)
+  // 1. Fetch token and SOL prices and pool addresses ONCE per run (Cached in-memory, NO N+1)
   const tokenPriceUsd = await getTokenPriceUsd(mint);
+  const solPriceUsd = await getSolPriceUsd(mint);
+  const knownPoolAddresses = await getKnownPoolAddresses(mint);
 
   // 2. Load tracked whales from D1
   let whales = await loadTrackedWhales(env.DB);
@@ -148,7 +210,7 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
     return { activeWhalesCount: 0, eventsCount: 0, newChildrenCount: 0 };
   }
 
-  console.log(`[Pipeline] Detected ${changedWhales.length} active whales with balance changes.`);
+  console.log(`[Pipeline] Detected ${changedWhales.length} active wallets with balance changes.`);
 
   // 4. Phase B: Deep Tx Parsing (Skip LP_POOL from signature polling)
   const nonLpChanged = changedWhales.filter((c) => c.whale.tag !== "LP_POOL");
@@ -184,8 +246,19 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
   // Classify transactions per whale
   for (const item of changedWhales) {
     const { whale, newRawBalance, newUiBalance } = item;
-    const sigs = whaleSigsMap.get(whale.ata_address) || [];
 
+    // LP Pools: Only update balance quietly, never parse transactions or send alerts
+    if (whale.tag === "LP_POOL") {
+      whaleUpdates.push({
+        ata_address: whale.ata_address,
+        raw_balance: newRawBalance.toString(),
+        ui_balance: newUiBalance,
+        last_signature: whale.last_signature,
+      });
+      continue;
+    }
+
+    const sigs = whaleSigsMap.get(whale.ata_address) || [];
     const latestSig: string | null = sigs[0] || null;
 
     // Process signatures in chronological order (oldest to newest)
@@ -201,7 +274,11 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
         mint,
         allKnownOwners,
         tokenPriceUsd,
-        decimals
+        decimals,
+        solPriceUsd,
+        knownPoolAddresses,
+        minUsd,
+        minTokens
       );
       if (classification) {
         detectedEvents.push(classification.event);
@@ -211,15 +288,15 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
           allKnownOwners.add(classification.childCandidate.destOwner);
         }
 
-        // Filter volume to avoid spamming the channel with micro transactions
+        // Filter volume to avoid spamming the channel with micro transactions.
+        // Strictly require actualUsdValue >= minUsd (or token amount >= minTokens if set, or high priority CEX).
         const tokenAmount = Math.abs(classification.event.token_delta);
-        const estimatedUsd = tokenAmount * tokenPriceUsd;
+        const tradeUsd = classification.actualUsdValue;
 
         const meetsVolume =
-          estimatedUsd >= minUsd ||
+          tradeUsd >= minUsd ||
           (minTokens > 0 && tokenAmount >= minTokens) ||
-          classification.isHighPriorityCex ||
-          Boolean(classification.childCandidate);
+          classification.isHighPriorityCex;
 
         if (meetsVolume) {
           // Internal transfer deduplication: If Whale A transfers to Whale B (both tracked),
@@ -327,15 +404,21 @@ export default {
         `SELECT * FROM whale_events ORDER BY block_time DESC LIMIT 10`
       ).all();
 
-      const currentPriceUsd = await getTokenPriceUsd(env.TOKEN_MINT || DEFAULT_MINT);
+      const mint = env.TOKEN_MINT || DEFAULT_MINT;
+      const currentPriceUsd = await getTokenPriceUsd(mint);
+      const solPriceUsd = await getSolPriceUsd(mint);
+      const knownPools = await getKnownPoolAddresses(mint);
 
       const stats = {
         status: "online",
-        tokenMint: env.TOKEN_MINT || DEFAULT_MINT,
+        tokenMint: mint,
         tokenSymbol: env.TOKEN_SYMBOL || DEFAULT_SYMBOL,
         currentPriceUsd,
-        totalTrackedWhales: whales.length,
+        solPriceUsd,
+        knownPoolsCount: knownPools.size,
+        totalTrackedWallets: whales.length,
         specialTags: {
+          rankedWhales: whales.filter((w) => w.rank !== null).length,
           treasury: whales.filter((w) => w.tag === "TREASURY").length,
           lpPool: whales.filter((w) => w.tag === "LP_POOL").length,
           cexMm: whales.filter((w) => w.tag === "CEX_MM").length,
@@ -350,7 +433,7 @@ export default {
       });
     }
 
-    // 2. Manually trigger Top Roster Sync (Protected)
+    // 2. Manually trigger Top Roster Sync & Pool Detection (Protected)
     if (path === "/sync-holders" && (request.method === "POST" || request.method === "GET")) {
       if (!isAuthorized) {
         return new Response("Unauthorized", { status: 401 });
@@ -361,7 +444,28 @@ export default {
       });
     }
 
-    // 3. Manually trigger Whale Balance Check (Protected)
+    // 3. Clean up Pools & Rogue Child Wallets (Protected)
+    if (path === "/cleanup-pools" && (request.method === "POST" || request.method === "GET")) {
+      if (!isAuthorized) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const mint = env.TOKEN_MINT || DEFAULT_MINT;
+      const dexPoolAddresses = await getKnownPoolAddresses(mint);
+      await cleanupPoolArtifacts(env.DB, Array.from(dexPoolAddresses));
+      const syncRes = await syncHoldersRoster(env);
+      return new Response(
+        JSON.stringify({
+          success: true,
+          cleanedPools: dexPoolAddresses.size,
+          ...syncRes,
+        }),
+        {
+          headers: { "Content-Type": "application/json" },
+        }
+      );
+    }
+
+    // 4. Manually trigger Whale Balance Check (Protected)
     if (path === "/check-now" && (request.method === "POST" || request.method === "GET")) {
       if (!isAuthorized) {
         return new Response("Unauthorized", { status: 401 });
@@ -372,7 +476,7 @@ export default {
       });
     }
 
-    // 4. Tag a specific wallet (Protected)
+    // 5. Tag a specific wallet (Protected)
     if (path === "/tag-wallet" && request.method === "POST") {
       if (!isAuthorized) {
         return new Response("Unauthorized", { status: 401 });
@@ -402,7 +506,7 @@ export default {
       }
     }
 
-    // 5. Test Telegram Alert (Protected if secret configured)
+    // 6. Test Telegram Alert (Protected if secret configured)
     if (path === "/test-alert" && (request.method === "POST" || request.method === "GET")) {
       if (!isAuthorized) {
         return new Response("Unauthorized", { status: 401 });
@@ -445,7 +549,7 @@ export default {
       );
     }
 
-    // 6. Post Rules Announcement & Pin in Channel (Protected if secret configured)
+    // 7. Post Rules Announcement & Pin in Channel (Protected if secret configured)
     if (path === "/post-rules" && (request.method === "POST" || request.method === "GET")) {
       if (!isAuthorized) {
         return new Response("Unauthorized", { status: 401 });
@@ -482,7 +586,7 @@ export default {
       );
     }
 
-    // 7. Whales list (Read-Only)
+    // 8. Whales list (Read-Only)
     if (path === "/whales" && request.method === "GET") {
       const whales = await loadTrackedWhales(env.DB);
       return new Response(JSON.stringify(whales, null, 2), {
@@ -490,7 +594,7 @@ export default {
       });
     }
 
-    // 8. Events list (Read-Only)
+    // 9. Events list (Read-Only)
     if (path === "/events" && request.method === "GET") {
       const limit = parseInt(url.searchParams.get("limit") || "50", 10);
       const events = await env.DB.prepare(

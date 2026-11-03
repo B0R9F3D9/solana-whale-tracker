@@ -1,0 +1,286 @@
+import { describe, it, expect } from "bun:test";
+import { classifyWhaleTransaction, isKnownDexOrPool } from "../src/classifier";
+import type { HeliusTransaction, WhaleRow } from "../src/types";
+
+const TARGET_MINT = "FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win";
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const METEORA_POOL_OWNER = "E8eQ1j7r1EaknRfkfkTrtUaeFBrw5rzcJGL7Kzj3WNf3";
+
+describe("Liquidity Pool Detection", () => {
+  it("recognizes known DEX programs", () => {
+    // Meteora DLMM program
+    expect(isKnownDexOrPool("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo")).toBe(true);
+    // Raydium AMM V4
+    expect(isKnownDexOrPool("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8")).toBe(true);
+    // Orca Whirlpool
+    expect(isKnownDexOrPool("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc")).toBe(true);
+    // Meteora Dynamic AMM
+    expect(isKnownDexOrPool("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG")).toBe(true);
+    // Normal user wallet
+    expect(isKnownDexOrPool("HLnp4cW4F1n9yXUu4eXN2p7Wp6Gj7qU5K8dY3Z1aTLcC")).toBe(false);
+  });
+
+  it("recognizes pools dynamically discovered from DexScreener", () => {
+    const knownPools = new Set([METEORA_POOL_OWNER]);
+    expect(isKnownDexOrPool(METEORA_POOL_OWNER, knownPools)).toBe(true);
+    expect(isKnownDexOrPool("SomeOtherWallet111111111111111111111111111", knownPools)).toBe(false);
+  });
+
+  it("never classifies transactions for a wallet tagged as LP_POOL", () => {
+    const poolWhale: WhaleRow = {
+      ata_address: "3mBxoXqkJxJHmMsByjhmLCsRB7Yq8G78tr7EBDzD2T2W",
+      owner_address: METEORA_POOL_OWNER,
+      rank: null,
+      tag: "LP_POOL",
+      raw_balance: "3000000000000",
+      ui_balance: 3000000,
+      last_signature: null,
+      updated_at: Date.now(),
+    };
+
+    const dummyTx: HeliusTransaction = {
+      signature: "sig123",
+      timestamp: Math.floor(Date.now() / 1000),
+      tokenTransfers: [
+        {
+          fromUserAccount: poolWhale.owner_address,
+          toUserAccount: "RetailBuyer1111111111111111111111111111111",
+          tokenAmount: 14827.5,
+          mint: TARGET_MINT,
+        },
+      ],
+    };
+
+    const res = classifyWhaleTransaction(
+      dummyTx,
+      poolWhale,
+      TARGET_MINT,
+      new Set(),
+      0.057,
+      9,
+      93.2,
+      new Set([METEORA_POOL_OWNER]),
+      1000
+    );
+
+    expect(res).toBeNull();
+  });
+
+  it("never creates a child candidate if the transfer destination is an LP pool", () => {
+    const rankedWhale: WhaleRow = {
+      ata_address: "WhaleAta1111111111111111111111111111111111",
+      owner_address: "WhaleOwner1111111111111111111111111111111",
+      rank: 5,
+      tag: "WHALE",
+      raw_balance: "5000000000000",
+      ui_balance: 5000000,
+      last_signature: null,
+      updated_at: Date.now(),
+    };
+
+    const dummyTx: HeliusTransaction = {
+      signature: "sig456",
+      timestamp: Math.floor(Date.now() / 1000),
+      tokenTransfers: [
+        {
+          fromUserAccount: rankedWhale.owner_address,
+          toUserAccount: METEORA_POOL_OWNER,
+          toTokenAccount: "PoolAta11111111111111111111111111111111111",
+          tokenAmount: 50000,
+          mint: TARGET_MINT,
+        },
+      ],
+    };
+
+    const res = classifyWhaleTransaction(
+      dummyTx,
+      rankedWhale,
+      TARGET_MINT,
+      new Set([rankedWhale.owner_address]),
+      0.057,
+      9,
+      93.2,
+      new Set([METEORA_POOL_OWNER]),
+      1000
+    );
+
+    expect(res).not.toBeNull();
+    // Destination is a pool, so childCandidate MUST be null
+    expect(res?.childCandidate).toBeNull();
+    expect(res?.event.event_type).not.toBe("WHALE_SPLIT");
+  });
+});
+
+describe("Volume Threshold & Accurate USD Value Filtering", () => {
+  const rankedWhale: WhaleRow = {
+    ata_address: "WhaleAta1111111111111111111111111111111111",
+    owner_address: "WhaleOwner1111111111111111111111111111111",
+    rank: 7,
+    tag: "WHALE",
+    raw_balance: "10000000000000",
+    ui_balance: 10000000,
+    last_signature: null,
+    updated_at: Date.now(),
+  };
+
+  it("correctly identifies a swap with direct USDC and uses exact stable amount as actualUsdValue", () => {
+    // 14,827.5 1WIN sold for 850.00 USDC
+    const tx: HeliusTransaction = {
+      signature: "sigSell850",
+      timestamp: Math.floor(Date.now() / 1000),
+      tokenTransfers: [
+        {
+          fromUserAccount: rankedWhale.owner_address,
+          toUserAccount: METEORA_POOL_OWNER,
+          tokenAmount: 14827.5,
+          mint: TARGET_MINT,
+        },
+        {
+          fromUserAccount: METEORA_POOL_OWNER,
+          toUserAccount: rankedWhale.owner_address,
+          tokenAmount: 850.0,
+          mint: USDC_MINT,
+        },
+      ],
+    };
+
+    const res = classifyWhaleTransaction(
+      tx,
+      rankedWhale,
+      TARGET_MINT,
+      new Set([rankedWhale.owner_address]),
+      0.0688, // Stale token price that would overestimate to $1020
+      9,
+      93.2,
+      new Set([METEORA_POOL_OWNER]),
+      1000
+    );
+
+    expect(res).not.toBeNull();
+    expect(res?.event.event_type).toBe("DEX_SELL");
+    // Crucial: actualUsdValue must be 850.00 (the exact USDC amount received), NOT 1020.13
+    expect(res?.actualUsdValue).toBe(850.0);
+    expect(res?.event.usd_or_sol_value).toBe("$850.00 USDC");
+
+    // Volume check logic: 850 is strictly below 1000 minUsd
+    const minUsd = 1000;
+    const meetsVolume = res!.actualUsdValue >= minUsd || res!.isHighPriorityCex;
+    expect(meetsVolume).toBe(false);
+  });
+
+  it("correctly accepts a swap with direct USDC above $1000", () => {
+    // 25,000 1WIN sold for 1425.00 USDC
+    const tx: HeliusTransaction = {
+      signature: "sigSell1425",
+      timestamp: Math.floor(Date.now() / 1000),
+      tokenTransfers: [
+        {
+          fromUserAccount: rankedWhale.owner_address,
+          toUserAccount: METEORA_POOL_OWNER,
+          tokenAmount: 25000,
+          mint: TARGET_MINT,
+        },
+        {
+          fromUserAccount: METEORA_POOL_OWNER,
+          toUserAccount: rankedWhale.owner_address,
+          tokenAmount: 1425.0,
+          mint: USDC_MINT,
+        },
+      ],
+    };
+
+    const res = classifyWhaleTransaction(
+      tx,
+      rankedWhale,
+      TARGET_MINT,
+      new Set([rankedWhale.owner_address]),
+      0.057,
+      9,
+      93.2,
+      new Set([METEORA_POOL_OWNER]),
+      1000
+    );
+
+    expect(res).not.toBeNull();
+    expect(res?.actualUsdValue).toBe(1425.0);
+    const minUsd = 1000;
+    const meetsVolume = res!.actualUsdValue >= minUsd || res!.isHighPriorityCex;
+    expect(meetsVolume).toBe(true);
+  });
+
+  it("does not qualify a micro transfer ($35.85) as WHALE_SPLIT or pass volume filter", () => {
+    const tx: HeliusTransaction = {
+      signature: "sigSplit35",
+      timestamp: Math.floor(Date.now() / 1000),
+      tokenTransfers: [
+        {
+          fromUserAccount: rankedWhale.owner_address,
+          toUserAccount: "RandomRecipient11111111111111111111111111",
+          toTokenAccount: "RandomAta1111111111111111111111111111111111",
+          tokenAmount: 625.37,
+          mint: TARGET_MINT,
+        },
+      ],
+    };
+
+    const res = classifyWhaleTransaction(
+      tx,
+      rankedWhale,
+      TARGET_MINT,
+      new Set([rankedWhale.owner_address]),
+      0.057, // 625.37 * 0.057 = $35.65
+      9,
+      93.2,
+      new Set(),
+      1000 // minAlertUsd = 1000
+    );
+
+    expect(res).not.toBeNull();
+    // Because 35.65 < 1000, it must NOT create a childCandidate!
+    expect(res?.childCandidate).toBeNull();
+    expect(res?.event.event_type).toBe("TRANSFER_OUT");
+    expect(res?.actualUsdValue).toBeLessThan(100);
+
+    const minUsd = 1000;
+    const meetsVolume = res!.actualUsdValue >= minUsd || res!.isHighPriorityCex;
+    expect(meetsVolume).toBe(false);
+  });
+
+  it("qualifies a genuine whale split (>= $1000) as WHALE_SPLIT and creates childCandidate", () => {
+    const tx: HeliusTransaction = {
+      signature: "sigSplitLarge",
+      timestamp: Math.floor(Date.now() / 1000),
+      tokenTransfers: [
+        {
+          fromUserAccount: rankedWhale.owner_address,
+          toUserAccount: "RealChildWallet1111111111111111111111111111",
+          toTokenAccount: "RealChildAta111111111111111111111111111111111",
+          tokenAmount: 50000, // 50,000 * 0.057 = $2,850
+          mint: TARGET_MINT,
+        },
+      ],
+    };
+
+    const res = classifyWhaleTransaction(
+      tx,
+      rankedWhale,
+      TARGET_MINT,
+      new Set([rankedWhale.owner_address]),
+      0.057,
+      9,
+      93.2,
+      new Set(),
+      1000
+    );
+
+    expect(res).not.toBeNull();
+    expect(res?.event.event_type).toBe("WHALE_SPLIT");
+    expect(res?.childCandidate).not.toBeNull();
+    expect(res?.childCandidate?.tag).toBe("CHILD_OF_RANK_7");
+    expect(res?.actualUsdValue).toBe(2850.0);
+
+    const minUsd = 1000;
+    const meetsVolume = res!.actualUsdValue >= minUsd || res!.isHighPriorityCex;
+    expect(meetsVolume).toBe(true);
+  });
+});
