@@ -284,3 +284,138 @@ describe("Volume Threshold & Accurate USD Value Filtering", () => {
     expect(meetsVolume).toBe(true);
   });
 });
+
+describe("In-Memory Diffing Roster Sync (Zero Redundant Writes)", () => {
+  function createMockD1(): { db: any; executedQueries: string[] } {
+    const executedQueries: string[] = [];
+    const db = {
+      prepare(query: string) {
+        return {
+          bind(...args: any[]) {
+            return {
+              query,
+              args,
+            };
+          },
+        };
+      },
+      async batch(statements: any[]) {
+        for (const s of statements) {
+          executedQueries.push(s.query);
+        }
+      },
+    };
+    return { db, executedQueries };
+  }
+
+  it("performs ZERO writes when top roster has not changed", async () => {
+    const { db, executedQueries } = createMockD1();
+
+    const existingWhales: WhaleRow[] = [
+      {
+        ata_address: "ATA1",
+        owner_address: "Owner1",
+        rank: 1,
+        tag: "WHALE",
+        raw_balance: "1000000",
+        ui_balance: 1000,
+        last_signature: null,
+        updated_at: 100,
+      },
+      {
+        ata_address: "ATA2",
+        owner_address: "Owner2",
+        rank: 2,
+        tag: "WHALE",
+        raw_balance: "500000",
+        ui_balance: 500,
+        last_signature: null,
+        updated_at: 100,
+      },
+    ];
+
+    const roster = [
+      {
+        ata_address: "ATA1",
+        owner_address: "Owner1",
+        rank: 1,
+        tag: "WHALE",
+        raw_balance: "1000000",
+        ui_balance: 1000,
+      },
+      {
+        ata_address: "ATA2",
+        owner_address: "Owner2",
+        rank: 2,
+        tag: "WHALE",
+        raw_balance: "500000",
+        ui_balance: 500,
+      },
+    ];
+
+    const { upsertTopWhalesRoster } = await import("../src/db");
+    const res = await upsertTopWhalesRoster(db, roster, existingWhales, new Set());
+    expect(res.inserted).toBe(0);
+    expect(res.updated).toBe(0);
+    expect(res.deleted).toBe(0);
+    expect(executedQueries.length).toBe(0);
+  });
+
+  it("updates only changed ranks and deletes pools from whales table", async () => {
+    const { db, executedQueries } = createMockD1();
+
+    const existingWhales: WhaleRow[] = [
+      {
+        ata_address: "ATA1",
+        owner_address: "Owner1",
+        rank: 1,
+        tag: "WHALE",
+        raw_balance: "1000000",
+        ui_balance: 1000,
+        last_signature: null,
+        updated_at: 100,
+      },
+      {
+        ata_address: "PoolATA",
+        owner_address: "PoolOwner",
+        rank: 22,
+        tag: "LP_POOL",
+        raw_balance: "500000",
+        ui_balance: 500,
+        last_signature: null,
+        updated_at: 100,
+      },
+    ];
+
+    const roster = [
+      {
+        ata_address: "ATA1",
+        owner_address: "Owner1",
+        rank: 2, // rank changed from 1 to 2
+        tag: "WHALE",
+        raw_balance: "1000000",
+        ui_balance: 1000,
+      },
+      {
+        ata_address: "ATA_NEW",
+        owner_address: "Owner_NEW",
+        rank: 1, // new rank 1
+        tag: "WHALE",
+        raw_balance: "2000000",
+        ui_balance: 2000,
+      },
+    ];
+
+    const { upsertTopWhalesRoster } = await import("../src/db");
+    const res = await upsertTopWhalesRoster(
+      db,
+      roster,
+      existingWhales,
+      new Set(["PoolOwner", "PoolATA"])
+    );
+    expect(res.inserted).toBe(1); // ATA_NEW inserted
+    expect(res.updated).toBe(1); // ATA1 rank updated from 1 to 2
+    expect(res.deleted).toBe(1); // PoolATA deleted from whales
+    expect(executedQueries.length).toBe(3);
+  });
+});

@@ -1,4 +1,4 @@
-// Cloudflare D1 Database Helper (Strictly Batching Operations)
+// Cloudflare D1 Database Helper (Strictly Batching Operations & Zero-Redundant-Write In-Memory Diffing)
 
 import type { WhaleRow, WhaleEvent, ChildWalletCandidate } from "./types";
 
@@ -72,9 +72,12 @@ export async function updateWhaleBalancesBatch(
 }
 
 /**
- * Inserts detected whale events into D1 whale_events
+ * Inserts detected whale events into D1 whale_events.
+ * Note: Only genuine events meeting volume criteria should ever be passed here.
  */
 export async function recordWhaleEventsBatch(db: D1Database, events: WhaleEvent[]): Promise<void> {
+  if (events.length === 0) return;
+
   const statements: D1PreparedStatement[] = [];
 
   for (const e of events) {
@@ -146,62 +149,125 @@ export async function registerChildWalletsBatch(
 }
 
 /**
- * Upserts Top roster from on-chain sync:
- * 1. Resets old ranks (prevents duplicate ranks and ghost rank retention).
- * 2. Upserts new top roster (whales with ranks 1..N and LP pools with rank = NULL and tag = 'LP_POOL').
- * 3. Removes demoted regular whales (preserving custom tagged wallets: TREASURY, CEX_MM, LP_POOL, CHILD_OF_*).
- * 4. Cleans up rogue child wallets created by pool ranks.
+ * Optimized In-Memory Diffing Roster Sync:
+ * Calculates exact diff between memory and database.
+ * If rank & tag have not changed, ZERO writes are performed to Cloudflare D1!
+ * Also prunes dust/rogue CHILD_OF_ wallets: keeps max 25 significant child wallets holding >= minChildRawBalance.
  */
-export async function upsertTopWhalesRoster(db: D1Database, roster: RosterItem[]): Promise<void> {
+export async function upsertTopWhalesRoster(
+  db: D1Database,
+  roster: RosterItem[],
+  existingWhales: WhaleRow[],
+  detectedPoolAddresses: Set<string>,
+  minChildRawBalance: bigint = 0n
+): Promise<{ inserted: number; updated: number; deleted: number }> {
   const now = Math.floor(Date.now() / 1000);
-  const statements: D1PreparedStatement[] = [
-    // 1. Reset all old ranks before updating
-    db.prepare(`UPDATE whales SET rank = NULL WHERE rank IS NOT NULL`),
-  ];
+  const statements: D1PreparedStatement[] = [];
 
-  for (const w of roster) {
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO whales (ata_address, owner_address, rank, tag, raw_balance, ui_balance, last_signature, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
-         ON CONFLICT(ata_address) DO UPDATE SET
-           owner_address = excluded.owner_address,
-           rank = excluded.rank,
-           tag = CASE
-             WHEN excluded.tag = 'LP_POOL' THEN 'LP_POOL'
-             WHEN whales.tag IN ('LP_POOL', 'TREASURY', 'CEX_MM', 'BINANCE_CLUSTER') THEN whales.tag
-             ELSE excluded.tag
-           END,
-           raw_balance = excluded.raw_balance,
-           ui_balance = excluded.ui_balance,
-           updated_at = excluded.updated_at`
-        )
-        .bind(w.ata_address, w.owner_address, w.rank, w.tag, w.raw_balance, w.ui_balance, now)
-    );
+  const existingMap = new Map<string, WhaleRow>();
+  for (const w of existingWhales) {
+    existingMap.set(w.ata_address, w);
   }
 
-  // 2. Remove demoted regular whales outside the top list (preserving tagged addresses)
-  statements.push(db.prepare(`DELETE FROM whales WHERE rank IS NULL AND tag = 'WHALE'`));
+  const newRosterAtas = new Set(roster.map((r) => r.ata_address));
 
-  // 3. Purge rogue child wallets created when pools were previously misidentified with ranks
-  statements.push(
-    db.prepare(`
-      DELETE FROM whales 
-      WHERE tag LIKE 'CHILD_OF_RANK_%' 
-        AND (
-          owner_address IN (SELECT owner_address FROM whales WHERE tag = 'LP_POOL')
-          OR tag IN (SELECT 'CHILD_OF_RANK_' || rank FROM whales WHERE tag = 'LP_POOL' AND rank IS NOT NULL)
-        )
-    `)
-  );
+  let inserted = 0;
+  let updated = 0;
+  let deleted = 0;
 
-  // 4. Ensure any pool has rank = NULL so it is never displayed as a ranked whale
-  statements.push(
-    db.prepare(`UPDATE whales SET rank = NULL WHERE tag = 'LP_POOL' AND rank IS NOT NULL`)
-  );
+  // 1. Loop through new roster: Insert new or Update changed ranks/tags ONLY
+  for (const w of roster) {
+    const existing = existingMap.get(w.ata_address);
+    if (!existing) {
+      inserted++;
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO whales (ata_address, owner_address, rank, tag, raw_balance, ui_balance, last_signature, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`
+          )
+          .bind(w.ata_address, w.owner_address, w.rank, w.tag, w.raw_balance, w.ui_balance, now)
+      );
+    } else {
+      // Preserve custom tags
+      const effectiveTag =
+        existing.tag === "TREASURY" ||
+        existing.tag === "CEX_MM" ||
+        existing.tag === "BINANCE_CLUSTER"
+          ? existing.tag
+          : w.tag;
 
-  await executeBatchChunked(db, statements);
+      // ONLY generate UPDATE if rank or tag actually changed!
+      if (existing.rank !== w.rank || existing.tag !== effectiveTag) {
+        updated++;
+        statements.push(
+          db
+            .prepare(`UPDATE whales SET rank = ?, tag = ?, updated_at = ? WHERE ata_address = ?`)
+            .bind(w.rank, effectiveTag, now, w.ata_address)
+        );
+      }
+    }
+  }
+
+  // 2. Prune and cap child wallets (max 25 significant children holding >= minChildRawBalance)
+  const existingChildren = existingWhales.filter((w) => w.tag.startsWith("CHILD_OF_"));
+  existingChildren.sort((a, b) => {
+    const ba = BigInt(a.raw_balance);
+    const bb = BigInt(b.raw_balance);
+    return bb > ba ? 1 : bb < ba ? -1 : 0;
+  });
+
+  const allowedChildAtas = new Set<string>();
+  for (let i = 0; i < Math.min(existingChildren.length, 25); i++) {
+    const child = existingChildren[i]!;
+    if (BigInt(child.raw_balance) >= minChildRawBalance && BigInt(child.raw_balance) > 0n) {
+      allowedChildAtas.add(child.ata_address);
+    }
+  }
+
+  // 3. Loop through existing whales: Handle demotions, pool cleanup, and child pruning
+  for (const existing of existingWhales) {
+    const isPool =
+      detectedPoolAddresses.has(existing.owner_address) ||
+      detectedPoolAddresses.has(existing.ata_address) ||
+      existing.tag === "LP_POOL";
+
+    if (isPool) {
+      deleted++;
+      statements.push(
+        db.prepare(`DELETE FROM whales WHERE ata_address = ?`).bind(existing.ata_address)
+      );
+    } else if (existing.tag.startsWith("CHILD_OF_")) {
+      // Delete if not in allowed top 25 children or under min balance, unless it entered the top 100 roster
+      if (!allowedChildAtas.has(existing.ata_address) && !newRosterAtas.has(existing.ata_address)) {
+        deleted++;
+        statements.push(
+          db.prepare(`DELETE FROM whales WHERE ata_address = ?`).bind(existing.ata_address)
+        );
+      }
+    } else if (!newRosterAtas.has(existing.ata_address)) {
+      if (existing.tag === "WHALE") {
+        deleted++;
+        statements.push(
+          db.prepare(`DELETE FROM whales WHERE ata_address = ?`).bind(existing.ata_address)
+        );
+      } else if (existing.rank !== null) {
+        // Demoted tagged wallet (e.g. TREASURY or CEX_MM dropped out of top 100)
+        updated++;
+        statements.push(
+          db
+            .prepare(`UPDATE whales SET rank = NULL, updated_at = ? WHERE ata_address = ?`)
+            .bind(now, existing.ata_address)
+        );
+      }
+    }
+  }
+
+  if (statements.length > 0) {
+    await executeBatchChunked(db, statements);
+  }
+
+  return { inserted, updated, deleted };
 }
 
 /**
@@ -239,28 +305,39 @@ export async function cleanupPoolArtifacts(
   db: D1Database,
   poolAddresses: string[]
 ): Promise<number> {
-  if (poolAddresses.length === 0) return 0;
-
   const statements: D1PreparedStatement[] = [];
-  for (const pool of poolAddresses) {
-    statements.push(
-      db
-        .prepare(
-          `UPDATE whales SET tag = 'LP_POOL', rank = NULL WHERE owner_address = ? OR ata_address = ?`
-        )
-        .bind(pool, pool)
-    );
-  }
 
-  // Delete child wallets created for pools or whose owner is a pool
+  // 1. Delete child wallets created for pools or whose owner is a pool
   statements.push(
     db.prepare(`
       DELETE FROM whales 
       WHERE tag LIKE 'CHILD_OF_RANK_%'
-        AND owner_address IN (SELECT owner_address FROM whales WHERE tag = 'LP_POOL')
+        AND (
+          owner_address IN (SELECT owner_address FROM whales WHERE tag = 'LP_POOL')
+          OR tag IN (SELECT 'CHILD_OF_RANK_' || rank FROM whales WHERE tag = 'LP_POOL' AND rank IS NOT NULL)
+        )
     `)
   );
 
+  // 2. Delete all LP_POOL rows ONCE outside the loop
+  statements.push(db.prepare(`DELETE FROM whales WHERE tag = 'LP_POOL'`));
+
+  // 3. Delete matching poolAddresses
+  for (const pool of poolAddresses) {
+    statements.push(
+      db.prepare(`DELETE FROM whales WHERE owner_address = ? OR ata_address = ?`).bind(pool, pool)
+    );
+  }
+
   await executeBatchChunked(db, statements);
   return statements.length;
+}
+
+/**
+ * Prunes events older than N days to prevent table bloat and stay within free tier storage
+ */
+export async function pruneOldEvents(db: D1Database, days = 7): Promise<number> {
+  const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
+  const res = await db.prepare(`DELETE FROM whale_events WHERE block_time < ?`).bind(cutoff).run();
+  return res.meta.changes || 0;
 }

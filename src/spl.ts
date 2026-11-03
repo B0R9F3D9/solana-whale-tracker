@@ -1,6 +1,16 @@
-// SPL Token Binary parsing & Base58 encoding utilities (Optimized)
+// SPL Token Binary parsing & Base58 encoding utilities (High-Performance Zero-Allocation)
 
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/**
+ * Static Base64 Lookup Table (initialized once at module load).
+ * Avoids any per-call allocations.
+ */
+const B64_LUT = new Uint8Array(128);
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+for (let i = 0; i < B64_CHARS.length; i++) {
+  B64_LUT[B64_CHARS.charCodeAt(i)] = i;
+}
 
 /**
  * Encodes a byte array (32-byte public key) into a Base58 string (Solana format).
@@ -60,27 +70,52 @@ export function extractTokenAmount(base64Data: string): bigint {
 }
 
 /**
- * High-performance sliced token account extraction (Phase C):
- * Reads raw 40-byte slice (owner bytes [0..32] + amount u64 [32..40]).
- * DOES NOT call encodeBase58 here to save 99% CPU time on 50k+ accounts.
+ * Zero-allocation u64 balance extraction directly from Base64 chars [42..53]
+ * (corresponds to bytes [32..39] of the 40-byte dataSlice).
+ * Avoids atob(), Uint8Array, and DataView on 50k+ accounts to stay under 10ms CPU limit.
  */
-export function extractSlicedAmount(
-  base64Data: string
-): { bytes: Uint8Array; amount: bigint } | null {
-  try {
-    const bytes = base64ToUint8Array(base64Data);
-    if (bytes.length < 40) return null;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const amount = view.getBigUint64(32, true);
-    return { bytes, amount };
-  } catch {
-    return null;
-  }
+export function extractSlicedAmountFast(base64Data: string): bigint {
+  if (base64Data.length < 54) return 0n;
+
+  const v42 = B64_LUT[base64Data.charCodeAt(42)]!;
+  const v43 = B64_LUT[base64Data.charCodeAt(43)]!;
+  const v44 = B64_LUT[base64Data.charCodeAt(44)]!;
+  const v45 = B64_LUT[base64Data.charCodeAt(45)]!;
+  const v46 = B64_LUT[base64Data.charCodeAt(46)]!;
+  const v47 = B64_LUT[base64Data.charCodeAt(47)]!;
+  const v48 = B64_LUT[base64Data.charCodeAt(48)]!;
+  const v49 = B64_LUT[base64Data.charCodeAt(49)]!;
+  const v50 = B64_LUT[base64Data.charCodeAt(50)]!;
+  const v51 = B64_LUT[base64Data.charCodeAt(51)]!;
+  const v52 = B64_LUT[base64Data.charCodeAt(52)]!;
+  const v53 = B64_LUT[base64Data.charCodeAt(53)]!;
+
+  const b0 = ((v42 & 3) << 6) | v43;
+  const b1 = (v44 << 2) | (v45 >> 4);
+  const b2 = ((v45 & 15) << 4) | (v46 >> 2);
+  const b3 = ((v46 & 3) << 6) | v47;
+
+  const b4 = (v48 << 2) | (v49 >> 4);
+  const b5 = ((v49 & 15) << 4) | (v50 >> 2);
+  const b6 = ((v50 & 3) << 6) | v51;
+  const b7 = (v52 << 2) | (v53 >> 4);
+
+  const lo = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0;
+  const hi = (b4 | (b5 << 8) | (b6 << 16) | (b7 << 24)) >>> 0;
+
+  if (hi === 0 && lo === 0) return 0n;
+  return (BigInt(hi) << 32n) | BigInt(lo);
 }
 
 /**
- * Decodes the 32-byte owner pubkey into Base58 string ONLY for the final top holders.
+ * Decodes the 32-byte owner pubkey from the first 44 Base64 characters (33 bytes -> subarray 0..32).
+ * Called ONLY for the top candidate accounts after sorting!
  */
-export function decodeOwnerFromSlice(bytes: Uint8Array): string {
-  return encodeBase58(bytes.subarray(0, 32));
+export function decodeOwnerFromBase64Slice(base64Data: string): string {
+  const binary = atob(base64Data.slice(0, 44));
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return encodeBase58(bytes);
 }
