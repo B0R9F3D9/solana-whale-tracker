@@ -12,18 +12,37 @@ export interface RosterItem {
 }
 
 /**
+ * Sorts whale rows in JS memory:
+ * 1. Ranked whales (rank !== null) ascending by rank
+ * 2. Unranked whales (rank === null) descending by ui_balance
+ */
+function sortWhaleRows(rows: WhaleRow[]): WhaleRow[] {
+  return rows.sort((a, b) => {
+    if (a.rank !== null && b.rank !== null) {
+      return a.rank - b.rank;
+    }
+    if (a.rank !== null && b.rank === null) {
+      return -1;
+    }
+    if (a.rank === null && b.rank !== null) {
+      return 1;
+    }
+    return b.ui_balance - a.ui_balance;
+  });
+}
+
+/**
  * Loads all tracked whales from D1
  */
 export async function loadTrackedWhales(db: D1Database): Promise<WhaleRow[]> {
   const result = await db
     .prepare(
       `SELECT ata_address, owner_address, rank, tag, raw_balance, ui_balance, last_signature, updated_at
-       FROM whales
-       ORDER BY rank ASC, ui_balance DESC`
+       FROM whales`
     )
     .all<WhaleRow>();
 
-  return result.results || [];
+  return sortWhaleRows(result.results || []);
 }
 
 /**
@@ -148,11 +167,19 @@ export async function registerChildWalletsBatch(
   await executeBatchChunked(db, statements);
 }
 
+export interface UpsertRosterResult {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  updatedWhales: WhaleRow[];
+}
+
 /**
  * Optimized In-Memory Diffing Roster Sync:
  * Calculates exact diff between memory and database.
  * If rank & tag have not changed, ZERO writes are performed to Cloudflare D1!
  * Also prunes dust/rogue CHILD_OF_ wallets: keeps max 25 significant child wallets holding >= minChildRawBalance.
+ * Returns updatedWhales array to completely eliminate secondary SELECT from D1.
  */
 export async function upsertTopWhalesRoster(
   db: D1Database,
@@ -160,7 +187,7 @@ export async function upsertTopWhalesRoster(
   existingWhales: WhaleRow[],
   detectedPoolAddresses: Set<string>,
   minChildRawBalance: bigint = 0n
-): Promise<{ inserted: number; updated: number; deleted: number }> {
+): Promise<UpsertRosterResult> {
   const now = Math.floor(Date.now() / 1000);
   const statements: D1PreparedStatement[] = [];
 
@@ -175,6 +202,8 @@ export async function upsertTopWhalesRoster(
   let updated = 0;
   let deleted = 0;
 
+  const updatedWhales: WhaleRow[] = [];
+
   // 1. Loop through new roster: Insert new or Update changed ranks/tags ONLY
   for (const w of roster) {
     const existing = existingMap.get(w.ata_address);
@@ -188,6 +217,16 @@ export async function upsertTopWhalesRoster(
           )
           .bind(w.ata_address, w.owner_address, w.rank, w.tag, w.raw_balance, w.ui_balance, now)
       );
+      updatedWhales.push({
+        ata_address: w.ata_address,
+        owner_address: w.owner_address,
+        rank: w.rank,
+        tag: w.tag,
+        raw_balance: w.raw_balance,
+        ui_balance: w.ui_balance,
+        last_signature: null,
+        updated_at: now,
+      });
     } else {
       // Preserve custom tags
       const effectiveTag =
@@ -197,8 +236,10 @@ export async function upsertTopWhalesRoster(
           ? existing.tag
           : w.tag;
 
+      const isChanged = existing.rank !== w.rank || existing.tag !== effectiveTag;
+
       // ONLY generate UPDATE if rank or tag actually changed!
-      if (existing.rank !== w.rank || existing.tag !== effectiveTag) {
+      if (isChanged) {
         updated++;
         statements.push(
           db
@@ -206,6 +247,17 @@ export async function upsertTopWhalesRoster(
             .bind(w.rank, effectiveTag, now, w.ata_address)
         );
       }
+
+      updatedWhales.push({
+        ata_address: w.ata_address,
+        owner_address: w.owner_address,
+        rank: w.rank,
+        tag: effectiveTag,
+        raw_balance: existing.raw_balance,
+        ui_balance: existing.ui_balance,
+        last_signature: existing.last_signature,
+        updated_at: isChanged ? now : existing.updated_at,
+      });
     }
   }
 
@@ -227,6 +279,10 @@ export async function upsertTopWhalesRoster(
 
   // 3. Loop through existing whales: Handle demotions, pool cleanup, and child pruning
   for (const existing of existingWhales) {
+    if (newRosterAtas.has(existing.ata_address)) {
+      continue;
+    }
+
     const isPool =
       detectedPoolAddresses.has(existing.owner_address) ||
       detectedPoolAddresses.has(existing.ata_address) ||
@@ -239,26 +295,35 @@ export async function upsertTopWhalesRoster(
       );
     } else if (existing.tag.startsWith("CHILD_OF_")) {
       // Delete if not in allowed top 25 children or under min balance, unless it entered the top 100 roster
-      if (!allowedChildAtas.has(existing.ata_address) && !newRosterAtas.has(existing.ata_address)) {
+      if (!allowedChildAtas.has(existing.ata_address)) {
         deleted++;
         statements.push(
           db.prepare(`DELETE FROM whales WHERE ata_address = ?`).bind(existing.ata_address)
         );
+      } else {
+        updatedWhales.push(existing);
       }
-    } else if (!newRosterAtas.has(existing.ata_address)) {
-      if (existing.tag === "WHALE") {
-        deleted++;
-        statements.push(
-          db.prepare(`DELETE FROM whales WHERE ata_address = ?`).bind(existing.ata_address)
-        );
-      } else if (existing.rank !== null) {
-        // Demoted tagged wallet (e.g. TREASURY or CEX_MM dropped out of top 100)
+    } else if (existing.tag === "WHALE") {
+      deleted++;
+      statements.push(
+        db.prepare(`DELETE FROM whales WHERE ata_address = ?`).bind(existing.ata_address)
+      );
+    } else {
+      // Custom tagged wallet (e.g. TREASURY or CEX_MM dropped out of top 100)
+      if (existing.rank !== null) {
         updated++;
         statements.push(
           db
             .prepare(`UPDATE whales SET rank = NULL, updated_at = ? WHERE ata_address = ?`)
             .bind(now, existing.ata_address)
         );
+        updatedWhales.push({
+          ...existing,
+          rank: null,
+          updated_at: now,
+        });
+      } else {
+        updatedWhales.push(existing);
       }
     }
   }
@@ -267,7 +332,9 @@ export async function upsertTopWhalesRoster(
     await executeBatchChunked(db, statements);
   }
 
-  return { inserted, updated, deleted };
+  sortWhaleRows(updatedWhales);
+
+  return { inserted, updated, deleted, updatedWhales };
 }
 
 /**

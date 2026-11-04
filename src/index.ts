@@ -30,7 +30,10 @@ const DEFAULT_SYMBOL = "1WIN";
 const DEFAULT_DECIMALS = 9;
 const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 
-// In-Memory Worker Isolate Caches (Cuts D1 rows_read by 98%!)
+// Edge & In-Memory Worker Caches (Two-Tier Cache: L1 Isolate Memory + L2 Cloudflare Cache API)
+const WHALES_EDGE_CACHE_URL = "https://internal.whale-tracker.local/cache/whales-v1";
+const EVENTS_EDGE_CACHE_URL = "https://internal.whale-tracker.local/cache/events-v1";
+
 let cachedWhales: WhaleRow[] | null = null;
 let lastWhalesCacheTime = 0;
 const WHALES_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -39,18 +42,140 @@ let cachedRecentEvents: any[] = [];
 let lastEventsCacheTime = 0;
 
 /**
- * Returns tracked whales from isolate memory if cached, or fetches from D1.
- * Excludes LP_POOL rows from active whale tracking.
+ * Saves tracked whales to both L1 memory cache and L2 Cloudflare Edge Cache.
+ */
+async function setTrackedWhalesCache(whales: WhaleRow[]): Promise<void> {
+  cachedWhales = whales;
+  lastWhalesCacheTime = Date.now();
+  try {
+    if (typeof caches !== "undefined" && caches.default) {
+      const res = new Response(JSON.stringify(whales), {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=1800", // 30 minutes
+        },
+      });
+      await caches.default.put(WHALES_EDGE_CACHE_URL, res);
+    }
+  } catch (err) {
+    console.warn("[Cache] Failed to write whales to Edge Cache:", err);
+  }
+}
+
+/**
+ * Invalidates L1 and L2 whales cache
+ */
+async function invalidateWhalesCache(): Promise<void> {
+  cachedWhales = null;
+  lastWhalesCacheTime = 0;
+  try {
+    if (typeof caches !== "undefined" && caches.default) {
+      await caches.default.delete(WHALES_EDGE_CACHE_URL);
+    }
+  } catch (err) {
+    console.warn("[Cache] Failed to delete whales from Edge Cache:", err);
+  }
+}
+
+/**
+ * Invalidates L1 and L2 events cache
+ */
+async function invalidateEventsCache(): Promise<void> {
+  cachedRecentEvents = [];
+  lastEventsCacheTime = 0;
+  try {
+    if (typeof caches !== "undefined" && caches.default) {
+      await caches.default.delete(EVENTS_EDGE_CACHE_URL);
+    }
+  } catch (err) {
+    console.warn("[Cache] Failed to delete events from Edge Cache:", err);
+  }
+}
+
+/**
+ * Returns tracked whales from L1 memory or L2 Edge Cache (caches.default).
+ * Falls back to D1 database only when both cache tiers are cold or forceRefresh is true.
+ * Note: Does not filter LP_POOL rows so syncHoldersRoster can detect and purge them.
  */
 async function getTrackedWhalesCached(db: D1Database, forceRefresh = false): Promise<WhaleRow[]> {
   const now = Date.now();
+
+  // 1. L1 Memory Cache Check
   if (!forceRefresh && cachedWhales !== null && now - lastWhalesCacheTime < WHALES_CACHE_TTL_MS) {
     return cachedWhales;
   }
+
+  // 2. L2 Cloudflare Edge Cache Check (survives V8 isolate restarts across crons)
+  if (!forceRefresh) {
+    try {
+      if (typeof caches !== "undefined" && caches.default) {
+        const match = await caches.default.match(WHALES_EDGE_CACHE_URL);
+        if (match) {
+          const loaded = (await match.json()) as WhaleRow[];
+          if (Array.isArray(loaded)) {
+            cachedWhales = loaded;
+            lastWhalesCacheTime = now;
+            return cachedWhales;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[Cache] Failed to read whales from Edge Cache:", err);
+    }
+  }
+
+  // 3. D1 Database Fallback
   const loaded = await loadTrackedWhales(db);
-  cachedWhales = loaded.filter((w) => w.tag !== "LP_POOL");
-  lastWhalesCacheTime = now;
-  return cachedWhales;
+  await setTrackedWhalesCache(loaded);
+  return loaded;
+}
+
+/**
+ * Retrieves recent whale events using L1 memory and L2 Edge Cache
+ */
+async function getRecentEventsCached(db: D1Database): Promise<any[]> {
+  const now = Date.now();
+  if (cachedRecentEvents.length > 0 && now - lastEventsCacheTime < 60_000) {
+    return cachedRecentEvents;
+  }
+
+  try {
+    if (typeof caches !== "undefined" && caches.default) {
+      const match = await caches.default.match(EVENTS_EDGE_CACHE_URL);
+      if (match) {
+        const data = (await match.json()) as any[];
+        if (Array.isArray(data)) {
+          cachedRecentEvents = data;
+          lastEventsCacheTime = now;
+          return cachedRecentEvents;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[Cache] Failed to read events from Edge Cache:", err);
+  }
+
+  const res = await db
+    .prepare(`SELECT * FROM whale_events ORDER BY block_time DESC LIMIT 10`)
+    .all();
+  cachedRecentEvents = res.results || [];
+  lastEventsCacheTime = now;
+
+  try {
+    if (typeof caches !== "undefined" && caches.default) {
+      const response = new Response(JSON.stringify(cachedRecentEvents), {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=60",
+        },
+      });
+      await caches.default.put(EVENTS_EDGE_CACHE_URL, response);
+    }
+  } catch (err) {
+    console.warn("[Cache] Failed to write events to Edge Cache:", err);
+  }
+
+  return cachedRecentEvents;
 }
 
 /**
@@ -169,7 +294,7 @@ async function syncHoldersRoster(env: Env): Promise<{
       : minChildFromUsd || minChildFromRank || 0n;
 
   // Load existing whales for in-memory diffing (Zero-write if unchanged!)
-  const existingWhales = await getTrackedWhalesCached(env.DB, true);
+  const existingWhales = await getTrackedWhalesCached(env.DB, false);
   const diffResult = await upsertTopWhalesRoster(
     env.DB,
     rosterItems,
@@ -178,13 +303,8 @@ async function syncHoldersRoster(env: Env): Promise<{
     minChildRawBalance
   );
 
-  // Update in-memory cache
-  if (diffResult.inserted > 0 || diffResult.updated > 0 || diffResult.deleted > 0) {
-    cachedWhales = (await loadTrackedWhales(env.DB)).filter((w) => w.tag !== "LP_POOL");
-    lastWhalesCacheTime = Date.now();
-  } else {
-    lastWhalesCacheTime = Date.now();
-  }
+  // Update in-memory and Edge Cache directly without redundant D1 SELECT
+  await setTrackedWhalesCache(diffResult.updatedWhales);
 
   // Automatic daily pruning: clean up events older than 7 days (runs once per day around 00:xx UTC)
   const now = new Date();
@@ -220,13 +340,16 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
   const solPriceUsd = await getSolPriceUsd(mint);
   const knownPoolAddresses = await getKnownPoolAddresses(mint);
 
-  // 2. Load tracked whales from in-memory cache (Zero D1 SELECT calls!)
-  let whales = await getTrackedWhalesCached(env.DB);
-  if (whales.length === 0) {
+  // 2. Load tracked whales from cache (Zero D1 SELECT calls!)
+  let rawWhales = await getTrackedWhalesCached(env.DB);
+  if (rawWhales.length === 0) {
     console.log("[Pipeline] In-memory whales cache is empty. Running sync...");
     await syncHoldersRoster(env);
-    whales = await getTrackedWhalesCached(env.DB);
+    rawWhales = await getTrackedWhalesCached(env.DB);
   }
+
+  // Filter LP_POOL only for active pipeline checks
+  const whales = rawWhales.filter((w) => w.tag !== "LP_POOL");
 
   if (whales.length === 0) {
     return { activeWhalesCount: 0, eventsCount: 0, newChildrenCount: 0 };
@@ -358,9 +481,38 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
         if (meetsVolume) {
           detectedEvents.push(classification.event);
 
+          let addedChildCandidate: ChildWalletCandidate | null = null;
           if (classification.childCandidate) {
-            newChildren.push(classification.childCandidate);
-            allKnownOwners.add(classification.childCandidate.destOwner);
+            const candidate = classification.childCandidate;
+            const currentWhales = cachedWhales || whales;
+            const allChildBalances: bigint[] = [];
+
+            for (const w of currentWhales) {
+              if (
+                w.tag.startsWith("CHILD_OF_") &&
+                !newChildren.some((c) => c.destAta === w.ata_address)
+              ) {
+                allChildBalances.push(BigInt(w.raw_balance));
+              }
+            }
+            for (const c of newChildren) {
+              allChildBalances.push(BigInt(c.initialRawBalance));
+            }
+
+            // Sort child wallet balances descending
+            allChildBalances.sort((a, b) => (b > a ? 1 : b < a ? -1 : 0));
+
+            const candidateRaw = BigInt(candidate.initialRawBalance);
+            const cutoffBalance = allChildBalances[24]; // 25th largest balance
+
+            if (
+              allChildBalances.length < 25 ||
+              (cutoffBalance !== undefined && candidateRaw > cutoffBalance)
+            ) {
+              newChildren.push(candidate);
+              allKnownOwners.add(candidate.destOwner);
+              addedChildCandidate = candidate;
+            }
           }
 
           // Internal transfer deduplication: If Whale A transfers to Whale B (both tracked),
@@ -375,7 +527,7 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
               classification.event,
               symbol,
               classification.isHighPriorityCex,
-              classification.childCandidate
+              addedChildCandidate
             );
             alertsToSend.push(alertHtml);
           }
@@ -398,7 +550,7 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
 
   if (detectedEvents.length > 0) {
     await recordWhaleEventsBatch(env.DB, detectedEvents);
-    lastEventsCacheTime = 0; // invalidate recent events cache
+    await invalidateEventsCache();
   }
 
   if (newChildren.length > 0) {
@@ -432,6 +584,7 @@ async function runWhaleCheckPipeline(env: Env): Promise<{
         });
       }
     }
+    await setTrackedWhalesCache(cachedWhales);
   }
 
   // 7. Send Telegram alerts via rate-limiting queue / digest
@@ -489,17 +642,10 @@ export default {
       authHeader === `Bearer ${env.ADMIN_SECRET}` ||
       url.searchParams.get("key") === env.ADMIN_SECRET;
 
-    // 1. Health & Statistics Dashboard (Public, in-memory cached)
+    // 1. Health & Statistics Dashboard (Public, in-memory + Edge Cache)
     if (path === "/" || path === "/status") {
       const whales = await getTrackedWhalesCached(env.DB);
-
-      if (Date.now() - lastEventsCacheTime > 60_000 || cachedRecentEvents.length === 0) {
-        const res = await env.DB.prepare(
-          `SELECT * FROM whale_events ORDER BY block_time DESC LIMIT 10`
-        ).all();
-        cachedRecentEvents = res.results || [];
-        lastEventsCacheTime = Date.now();
-      }
+      const recentEvents = await getRecentEventsCached(env.DB);
 
       const mint = env.TOKEN_MINT || DEFAULT_MINT;
       const currentPriceUsd = await getTokenPriceUsd(mint);
@@ -521,11 +667,14 @@ export default {
           binanceCluster: whales.filter((w) => w.tag === "BINANCE_CLUSTER").length,
           children: whales.filter((w) => w.tag.startsWith("CHILD_OF_")).length,
         },
-        recentEvents: cachedRecentEvents,
+        recentEvents,
       };
 
       return new Response(JSON.stringify(stats, null, 2), {
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=30",
+        },
       });
     }
 
@@ -561,7 +710,7 @@ export default {
       }
 
       // Force refresh cache and run roster sync with dust/child pruning
-      cachedWhales = null;
+      await invalidateWhalesCache();
       const syncRes = await syncHoldersRoster(env);
 
       return new Response(
@@ -585,7 +734,7 @@ export default {
       const mint = env.TOKEN_MINT || DEFAULT_MINT;
       const dexPoolAddresses = await getKnownPoolAddresses(mint);
       await cleanupPoolArtifacts(env.DB, Array.from(dexPoolAddresses));
-      cachedWhales = null;
+      await invalidateWhalesCache();
       const syncRes = await syncHoldersRoster(env);
       return new Response(
         JSON.stringify({
@@ -629,7 +778,7 @@ export default {
         }
 
         const changes = await setWalletTag(env.DB, { owner_address, ata_address, rank }, tag);
-        cachedWhales = null; // invalidate cache
+        await invalidateWhalesCache(); // invalidate L1 and L2 cache
         return new Response(JSON.stringify({ success: true, rowsUpdated: changes }), {
           headers: { "Content-Type": "application/json" },
         });
@@ -721,11 +870,14 @@ export default {
       );
     }
 
-    // 9. Whales list (Read-Only, in-memory cached)
+    // 9. Whales list (Read-Only, in-memory + Edge Cache)
     if (path === "/whales" && request.method === "GET") {
       const whales = await getTrackedWhalesCached(env.DB);
       return new Response(JSON.stringify(whales, null, 2), {
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=30",
+        },
       });
     }
 

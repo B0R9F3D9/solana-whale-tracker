@@ -417,5 +417,201 @@ describe("In-Memory Diffing Roster Sync (Zero Redundant Writes)", () => {
     expect(res.updated).toBe(1); // ATA1 rank updated from 1 to 2
     expect(res.deleted).toBe(1); // PoolATA deleted from whales
     expect(executedQueries.length).toBe(3);
+    // updatedWhales returned directly in memory without D1 SELECT
+    expect(res.updatedWhales.length).toBe(2);
+    expect(res.updatedWhales[0].ata_address).toBe("ATA_NEW");
+    expect(res.updatedWhales[0].rank).toBe(1);
+    expect(res.updatedWhales[1].ata_address).toBe("ATA1");
+    expect(res.updatedWhales[1].rank).toBe(2);
+  });
+
+  it("preserves existing.raw_balance and existing.ui_balance for existing whales to prevent race conditions", async () => {
+    const { db } = createMockD1();
+
+    const existingWhales: WhaleRow[] = [
+      {
+        ata_address: "ATA1",
+        owner_address: "Owner1",
+        rank: 1,
+        tag: "WHALE",
+        raw_balance: "1000000000",
+        ui_balance: 1000,
+        last_signature: "sig123",
+        updated_at: 100,
+      },
+    ];
+
+    // Roster scanned 2 seconds later has different balance (e.g. 900000000)
+    const roster = [
+      {
+        ata_address: "ATA1",
+        owner_address: "Owner1",
+        rank: 2, // rank changed
+        tag: "WHALE",
+        raw_balance: "900000000", // New on-chain balance
+        ui_balance: 900,
+      },
+    ];
+
+    const { upsertTopWhalesRoster } = await import("../src/db");
+    const res = await upsertTopWhalesRoster(db, roster, existingWhales, new Set());
+
+    const updated = res.updatedWhales.find((w) => w.ata_address === "ATA1");
+    expect(updated).toBeDefined();
+    expect(updated?.rank).toBe(2);
+    // Crucial: raw_balance and ui_balance MUST be preserved from existing, NOT overwritten by roster!
+    expect(updated?.raw_balance).toBe("1000000000");
+    expect(updated?.ui_balance).toBe(1000);
+    expect(updated?.last_signature).toBe("sig123");
+  });
+
+  it("constructs updatedWhales with surviving children and demoted custom tags", async () => {
+    const { db } = createMockD1();
+
+    const existingWhales: WhaleRow[] = [
+      {
+        ata_address: "ATA_TREASURY",
+        owner_address: "OwnerTreasury",
+        rank: 99,
+        tag: "TREASURY",
+        raw_balance: "500000000",
+        ui_balance: 500,
+        last_signature: "sigTreasury",
+        updated_at: 100,
+      },
+      {
+        ata_address: "ATA_CHILD",
+        owner_address: "OwnerChild",
+        rank: null,
+        tag: "CHILD_OF_RANK_1",
+        raw_balance: "300000000",
+        ui_balance: 300,
+        last_signature: "sigChild",
+        updated_at: 100,
+      },
+      {
+        ata_address: "ATA_DROPPED_WHALE",
+        owner_address: "OwnerDropped",
+        rank: 100,
+        tag: "WHALE",
+        raw_balance: "100000000",
+        ui_balance: 100,
+        last_signature: null,
+        updated_at: 100,
+      },
+    ];
+
+    // Roster no longer includes ATA_TREASURY or ATA_DROPPED_WHALE
+    const roster = [
+      {
+        ata_address: "ATA_TOP1",
+        owner_address: "OwnerTop1",
+        rank: 1,
+        tag: "WHALE",
+        raw_balance: "1000000000",
+        ui_balance: 1000,
+      },
+    ];
+
+    const { upsertTopWhalesRoster } = await import("../src/db");
+    const res = await upsertTopWhalesRoster(
+      db,
+      roster,
+      existingWhales,
+      new Set(),
+      100000000n // minChildRawBalance
+    );
+
+    // ATA_DROPPED_WHALE should be deleted
+    // ATA_TREASURY should be demoted to rank: null (not deleted)
+    // ATA_CHILD should survive (balance >= minChildRawBalance)
+    // ATA_TOP1 should be rank 1
+    expect(res.deleted).toBe(1);
+    expect(res.updatedWhales.length).toBe(3);
+
+    const top1 = res.updatedWhales.find((w) => w.ata_address === "ATA_TOP1");
+    expect(top1?.rank).toBe(1);
+
+    const treasury = res.updatedWhales.find((w) => w.ata_address === "ATA_TREASURY");
+    expect(treasury?.rank).toBeNull();
+    expect(treasury?.tag).toBe("TREASURY");
+    expect(treasury?.last_signature).toBe("sigTreasury");
+
+    const child = res.updatedWhales.find((w) => w.ata_address === "ATA_CHILD");
+    expect(child?.rank).toBeNull();
+    expect(child?.tag).toBe("CHILD_OF_RANK_1");
+  });
+});
+
+describe("D1 Query Optimization and In-Memory Sorting", () => {
+  it("loadTrackedWhales queries without ORDER BY and sorts in memory", async () => {
+    let capturedQuery = "";
+    const mockDb = {
+      prepare(query: string) {
+        capturedQuery = query;
+        return {
+          async all() {
+            return {
+              results: [
+                {
+                  ata_address: "UNRANKED_SMALL",
+                  owner_address: "O1",
+                  rank: null,
+                  tag: "CHILD_OF_RANK_1",
+                  raw_balance: "100",
+                  ui_balance: 10,
+                  last_signature: null,
+                  updated_at: 1,
+                },
+                {
+                  ata_address: "RANK_2",
+                  owner_address: "O2",
+                  rank: 2,
+                  tag: "WHALE",
+                  raw_balance: "2000",
+                  ui_balance: 200,
+                  last_signature: null,
+                  updated_at: 1,
+                },
+                {
+                  ata_address: "UNRANKED_LARGE",
+                  owner_address: "O3",
+                  rank: null,
+                  tag: "TREASURY",
+                  raw_balance: "5000",
+                  ui_balance: 500,
+                  last_signature: null,
+                  updated_at: 1,
+                },
+                {
+                  ata_address: "RANK_1",
+                  owner_address: "O4",
+                  rank: 1,
+                  tag: "WHALE",
+                  raw_balance: "3000",
+                  ui_balance: 300,
+                  last_signature: null,
+                  updated_at: 1,
+                },
+              ],
+            };
+          },
+        };
+      },
+    };
+
+    const { loadTrackedWhales } = await import("../src/db");
+    const loaded = await loadTrackedWhales(mockDb as any);
+
+    // SQL must not contain ORDER BY
+    expect(capturedQuery.toUpperCase()).not.toContain("ORDER BY");
+
+    // In-memory sorting: ranked first (1, 2), then unranked by ui_balance desc (500, 10)
+    expect(loaded.map((w) => w.ata_address)).toEqual([
+      "RANK_1",
+      "RANK_2",
+      "UNRANKED_LARGE",
+      "UNRANKED_SMALL",
+    ]);
   });
 });
